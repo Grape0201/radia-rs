@@ -3,8 +3,7 @@ members = [
     "radia-core",
     "radia-cli",
     "radia-input",
-    "radia-report",
-    "radia-gui/src-tauri"
+    "radia-report"
 ]
 resolver = "2"
 

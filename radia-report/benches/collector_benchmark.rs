@@ -143,7 +143,20 @@ fn benchmark_collector_comparison(c: &mut Criterion) {
         })
     });
 
-    // add more collector cases
+    group.bench_function("2_detailed_collector", |b| {
+        b.iter(|| {
+            let mut collector = radia_report::DetailedCollector::default();
+            calculate_dose_rate(
+                black_box(&physics_table),
+                black_box(&world),
+                black_box(&conversion_factors),
+                black_box(&intensity_by_group),
+                black_box(detector_position),
+                black_box(&sources),
+                &mut collector,
+            )
+        })
+    });
 
     group.finish();
 }

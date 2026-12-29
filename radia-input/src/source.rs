@@ -1,5 +1,5 @@
 use garde::Validate;
-use glam::Vec3A;
+use glam::{Vec3, Vec3A};
 use radia_core::source::{
     PointSource, generate_cuboid_source, generate_cylinder_source, generate_sphere_source,
 };
@@ -83,7 +83,7 @@ impl SourceShapeInput {
                 position,
                 intensity,
             } => vec![PointSource {
-                position: Vec3A::from_array(position),
+                position: Vec3::from_array(position),
                 intensity,
             }],
             Self::Cylinder {
@@ -158,7 +158,7 @@ mod tests {
         let sources = input.shape.build();
 
         assert_eq!(sources.len(), 1);
-        assert_eq!(sources[0].position, Vec3A::new(1.0, 2.0, 3.0));
+        assert_eq!(sources[0].position, Vec3::new(1.0, 2.0, 3.0));
         assert_eq!(sources[0].intensity, 100.0);
         assert_eq!(input.energy_groups, vec![1.0]);
     }

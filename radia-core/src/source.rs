@@ -1,8 +1,10 @@
 use crate::constants::EPSILON;
-use glam::Vec3A;
+use glam::{Vec3, Vec3A};
 
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy)]
 pub struct PointSource {
-    pub position: Vec3A,
+    pub position: Vec3,
     pub intensity: f32, // photons/sec or similar
 }
 
@@ -34,30 +36,38 @@ pub fn generate_cylinder_source(
     let dtheta = 2.0 * std::f32::consts::PI / nd_c as f32;
     let dz = height / nd_h as f32;
 
-    let mut total_weight = 0.0;
+    let cos_sin_theta: Vec<(f32, f32)> = (0..nd_c)
+        .map(|j| {
+            let theta = (j as f32 + 0.5) * dtheta;
+            (theta.cos(), theta.sin())
+        })
+        .collect();
+
+    let mut total_weight = 0.0f64;
 
     for i in 0..nd_r {
         let r = (i as f32 + 0.5) * dr;
         let weight = r; // proportional to volume element r dr dtheta dz
-        for j in 0..nd_c {
-            let theta = (j as f32 + 0.5) * dtheta;
+        for &(cos_t, sin_t) in &cos_sin_theta {
+            let radial = r * cos_t * u + r * sin_t * v;
+            let base = start + radial;
             for k in 0..nd_h {
                 let z = (k as f32 + 0.5) * dz;
-
-                let p = start + w * z + r * theta.cos() * u + r * theta.sin() * v;
+                let p = base + w * z;
 
                 sources.push(PointSource {
-                    position: p,
+                    position: p.into(),
                     intensity: weight,
                 });
-                total_weight += weight;
+                total_weight += weight as f64;
             }
         }
     }
 
     // Normalize intensities
+    let scale = (total_intensity as f64 / total_weight) as f32;
     for src in &mut sources {
-        src.intensity = src.intensity / total_weight * total_intensity;
+        src.intensity *= scale;
     }
 
     sources
@@ -92,7 +102,7 @@ pub fn generate_cuboid_source(
                 let z = zmin + (k as f32 + 0.5) * dz;
 
                 sources.push(PointSource {
-                    position: Vec3A::new(x, y, z),
+                    position: Vec3::new(x, y, z),
                     intensity: intensity_per_point,
                 });
             }
@@ -116,32 +126,45 @@ pub fn generate_sphere_source(
     let dtheta = std::f32::consts::PI / nd_theta as f32;
     let dphi = 2.0 * std::f32::consts::PI / nd_phi as f32;
 
-    let mut total_weight = 0.0;
+    let sin_cos_theta: Vec<(f32, f32)> = (0..nd_theta)
+        .map(|j| {
+            let theta = (j as f32 + 0.5) * dtheta;
+            (theta.sin(), theta.cos())
+        })
+        .collect();
+    let cos_sin_phi: Vec<(f32, f32)> = (0..nd_phi)
+        .map(|k| {
+            let phi = (k as f32 + 0.5) * dphi;
+            (phi.cos(), phi.sin())
+        })
+        .collect();
+
+    let mut total_weight = 0.0f64;
 
     for i in 0..nd_r {
         let r = (i as f32 + 0.5) * dr;
-        for j in 0..nd_theta {
-            let theta = (j as f32 + 0.5) * dtheta;
-            let weight = r * r * theta.sin(); // proportional to volume element r^2 sin(theta) dr dtheta dphi
-            for k in 0..nd_phi {
-                let phi = (k as f32 + 0.5) * dphi;
-
-                let px = center.x + r * theta.sin() * phi.cos();
-                let py = center.y + r * theta.sin() * phi.sin();
-                let pz = center.z + r * theta.cos();
+        let r2 = r * r;
+        for &(sin_t, cos_t) in &sin_cos_theta {
+            let weight = r2 * sin_t; // proportional to volume element r^2 sin(theta) dr dtheta dphi
+            let r_sin_t = r * sin_t;
+            let pz = center.z + r * cos_t;
+            for &(cos_p, sin_p) in &cos_sin_phi {
+                let px = center.x + r_sin_t * cos_p;
+                let py = center.y + r_sin_t * sin_p;
 
                 sources.push(PointSource {
-                    position: Vec3A::new(px, py, pz),
+                    position: Vec3::new(px, py, pz),
                     intensity: weight,
                 });
-                total_weight += weight;
+                total_weight += weight as f64;
             }
         }
     }
 
     // Normalize intensities
+    let scale = (total_intensity as f64 / total_weight) as f32;
     for src in &mut sources {
-        src.intensity = src.intensity / total_weight * total_intensity;
+        src.intensity *= scale;
     }
 
     sources

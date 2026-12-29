@@ -10,9 +10,189 @@ use crate::{
     RunMetadata, SimulationReport,
 };
 
+/// O(1) indexed accumulator for hot-path statistics inside `DetailedCollector`.
+#[derive(Default, Clone)]
+struct DetectorAccum {
+    position: [f32; 3],
+    total_uncollided: f64,
+    total_with_buildup: f64,
+    buildup_freq_vacuum: usize,
+    buildup_freq_by_mat: Vec<usize>,
+    energy_groups: Vec<Option<EnergyGroupResult>>,
+    ray_seg_vacuum: Option<PathSegmentSummary>,
+    ray_seg_by_mat: Vec<Option<PathSegmentSummary>>,
+}
+
+impl DetectorAccum {
+    fn new(position: [f32; 3]) -> Self {
+        Self {
+            position,
+            ..Default::default()
+        }
+    }
+
+    fn into_detector_result(&self, energy_groups_meta: &[f32]) -> DetectorResult {
+        let mut buildup_material_frequencies = std::collections::HashMap::new();
+        if self.buildup_freq_vacuum > 0 {
+            buildup_material_frequencies.insert(None, self.buildup_freq_vacuum);
+        }
+        for (mat_id, &count) in self.buildup_freq_by_mat.iter().enumerate() {
+            if count > 0 {
+                buildup_material_frequencies.insert(Some(mat_id), count);
+            }
+        }
+
+        let mut energy_group_details = Vec::new();
+        for eg in self.energy_groups.iter().flatten() {
+            let mut cloned = eg.clone();
+            if cloned.energy_mev == 0.0 {
+                if let Some(&e) = energy_groups_meta.get(cloned.group_index) {
+                    cloned.energy_mev = e;
+                }
+            }
+            energy_group_details.push(cloned);
+        }
+
+        let mut ray_path_summary = Vec::new();
+        if let Some(vac) = &self.ray_seg_vacuum {
+            ray_path_summary.push(vac.clone());
+        }
+        for seg in self.ray_seg_by_mat.iter().flatten() {
+            ray_path_summary.push(seg.clone());
+        }
+
+        DetectorResult {
+            position: self.position,
+            total_dose_rate_uncollided: self.total_uncollided as f32,
+            total_dose_rate_with_buildup: self.total_with_buildup as f32,
+            buildup_material_frequencies,
+            energy_group_details,
+            ray_path_summary,
+        }
+    }
+
+    fn merge_from(&mut self, other: Self) {
+        self.total_uncollided += other.total_uncollided;
+        self.total_with_buildup += other.total_with_buildup;
+        self.buildup_freq_vacuum += other.buildup_freq_vacuum;
+        if self.buildup_freq_by_mat.len() < other.buildup_freq_by_mat.len() {
+            self.buildup_freq_by_mat
+                .resize(other.buildup_freq_by_mat.len(), 0);
+        }
+        for (dst, src) in self
+            .buildup_freq_by_mat
+            .iter_mut()
+            .zip(other.buildup_freq_by_mat)
+        {
+            *dst += src;
+        }
+
+        if self.energy_groups.len() < other.energy_groups.len() {
+            self.energy_groups.resize(other.energy_groups.len(), None);
+        }
+        for (dst_slot, src_slot) in self.energy_groups.iter_mut().zip(other.energy_groups) {
+            if let Some(other_eg) = src_slot {
+                if let Some(eg) = dst_slot {
+                    eg.count += other_eg.count;
+                    if eg.energy_mev == 0.0 {
+                        eg.energy_mev = other_eg.energy_mev;
+                    }
+                    eg.uncollided_flux_sum += other_eg.uncollided_flux_sum;
+                    eg.uncollided_flux_min = eg.uncollided_flux_min.min(other_eg.uncollided_flux_min);
+                    eg.uncollided_flux_max = eg.uncollided_flux_max.max(other_eg.uncollided_flux_max);
+                    eg.buildup_factor_sum += other_eg.buildup_factor_sum;
+                    eg.buildup_factor_min = eg.buildup_factor_min.min(other_eg.buildup_factor_min);
+                    eg.buildup_factor_max = eg.buildup_factor_max.max(other_eg.buildup_factor_max);
+                    eg.uncollided_dose_rate_sum += other_eg.uncollided_dose_rate_sum;
+                    eg.uncollided_dose_rate_min =
+                        eg.uncollided_dose_rate_min.min(other_eg.uncollided_dose_rate_min);
+                    eg.uncollided_dose_rate_max =
+                        eg.uncollided_dose_rate_max.max(other_eg.uncollided_dose_rate_max);
+                    eg.dose_rate_with_buildup_sum += other_eg.dose_rate_with_buildup_sum;
+                    eg.dose_rate_with_buildup_min = eg
+                        .dose_rate_with_buildup_min
+                        .min(other_eg.dose_rate_with_buildup_min);
+                    eg.dose_rate_with_buildup_max = eg
+                        .dose_rate_with_buildup_max
+                        .max(other_eg.dose_rate_with_buildup_max);
+                } else {
+                    *dst_slot = Some(other_eg);
+                }
+            }
+        }
+
+        merge_seg_slot(&mut self.ray_seg_vacuum, other.ray_seg_vacuum);
+        if self.ray_seg_by_mat.len() < other.ray_seg_by_mat.len() {
+            self.ray_seg_by_mat.resize(other.ray_seg_by_mat.len(), None);
+        }
+        for (dst_slot, src_slot) in self.ray_seg_by_mat.iter_mut().zip(other.ray_seg_by_mat) {
+            merge_seg_slot(dst_slot, src_slot);
+        }
+    }
+}
+
+#[inline(always)]
+fn update_seg_slot(
+    slot: &mut Option<PathSegmentSummary>,
+    material_id: Option<MaterialIndex>,
+    physical_thickness: f32,
+    optical_thickness: f32,
+) {
+    if let Some(seg) = slot {
+        seg.segments += 1;
+        seg.physical_thickness_sum += physical_thickness;
+        seg.physical_thickness_min = seg.physical_thickness_min.min(physical_thickness);
+        seg.physical_thickness_max = seg.physical_thickness_max.max(physical_thickness);
+        seg.optical_thickness_sum += optical_thickness;
+        seg.optical_thickness_min = seg.optical_thickness_min.min(optical_thickness);
+        seg.optical_thickness_max = seg.optical_thickness_max.max(optical_thickness);
+    } else {
+        let material_name = material_id
+            .map(|id| format!("Material_{}", id))
+            .unwrap_or_else(|| "Vacuum".to_string());
+        *slot = Some(PathSegmentSummary {
+            material_id,
+            material_name,
+            segments: 1,
+            physical_thickness_sum: physical_thickness,
+            physical_thickness_min: physical_thickness,
+            physical_thickness_max: physical_thickness,
+            optical_thickness_sum: optical_thickness,
+            optical_thickness_min: optical_thickness,
+            optical_thickness_max: optical_thickness,
+        });
+    }
+}
+
+#[inline(always)]
+fn merge_seg_slot(dst: &mut Option<PathSegmentSummary>, src: Option<PathSegmentSummary>) {
+    if let Some(other_seg) = src {
+        if let Some(seg) = dst {
+            seg.segments += other_seg.segments;
+            seg.physical_thickness_sum += other_seg.physical_thickness_sum;
+            seg.physical_thickness_min = seg
+                .physical_thickness_min
+                .min(other_seg.physical_thickness_min);
+            seg.physical_thickness_max = seg
+                .physical_thickness_max
+                .max(other_seg.physical_thickness_max);
+            seg.optical_thickness_sum += other_seg.optical_thickness_sum;
+            seg.optical_thickness_min = seg
+                .optical_thickness_min
+                .min(other_seg.optical_thickness_min);
+            seg.optical_thickness_max = seg
+                .optical_thickness_max
+                .max(other_seg.optical_thickness_max);
+        } else {
+            *dst = Some(other_seg);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct DetailedCollector {
     pub report: SimulationReport,
+    accums: Vec<DetectorAccum>,
 }
 
 impl DetailedCollector {
@@ -162,6 +342,7 @@ impl DetailedCollector {
                 results: Vec::new(),
                 warnings: Vec::new(),
             },
+            accums: Vec::new(),
         }
     }
 
@@ -327,10 +508,21 @@ impl DetailedCollector {
         }
 
         let _ = writeln!(md, "## Results");
-        if self.report.results.is_empty() {
+        let materialized;
+        let results: &[DetectorResult] = if self.report.results.is_empty() && !self.accums.is_empty() {
+            materialized = self
+                .accums
+                .iter()
+                .map(|a| a.into_detector_result(&self.report.physics_data.energy_groups))
+                .collect::<Vec<_>>();
+            &materialized
+        } else {
+            &self.report.results
+        };
+        if results.is_empty() {
             let _ = writeln!(md, "No results collected.");
         } else {
-            for (i, res) in self.report.results.iter().enumerate() {
+            for (i, res) in results.iter().enumerate() {
                 let _ = writeln!(
                     md,
                     "### Detector {} at `[{:.3}, {:.3}, {:.3}]`",
@@ -479,65 +671,57 @@ impl DetailedCollector {
 
 impl DoseCollector for DetailedCollector {
     fn begin_detector(&mut self, position: Vec3A) {
-        self.report.results.push(DetectorResult {
-            position: position.into(),
-            total_dose_rate_uncollided: 0.0,
-            total_dose_rate_with_buildup: 0.0,
-            buildup_material_frequencies: std::collections::HashMap::new(),
-            energy_group_details: Vec::new(),
-            ray_path_summary: Vec::new(),
-        });
+        self.accums.push(DetectorAccum::new(position.into()));
     }
 
     fn begin_source(&mut self, _position: Vec3A, _intensity: f32) {}
 
+    #[inline]
     fn record_ray_segment(
         &mut self,
         material_id: Option<MaterialIndex>,
         physical_thickness: f32,
         optical_thickness: f32,
     ) {
-        if let Some(res) = self.report.results.last_mut() {
-            if let Some(seg) = res
-                .ray_path_summary
-                .iter_mut()
-                .find(|s| s.material_id == material_id)
-            {
-                seg.segments += 1;
-                seg.physical_thickness_sum += physical_thickness;
-                seg.physical_thickness_min = seg.physical_thickness_min.min(physical_thickness);
-                seg.physical_thickness_max = seg.physical_thickness_max.max(physical_thickness);
-                seg.optical_thickness_sum += optical_thickness;
-                seg.optical_thickness_min = seg.optical_thickness_min.min(optical_thickness);
-                seg.optical_thickness_max = seg.optical_thickness_max.max(optical_thickness);
-            } else {
-                let material_name = material_id
-                    .map(|id| format!("Material_{}", id))
-                    .unwrap_or_else(|| "Vacuum".to_string());
-
-                res.ray_path_summary.push(PathSegmentSummary {
-                    material_id,
-                    material_name,
-                    segments: 1,
-                    physical_thickness_sum: physical_thickness,
-                    physical_thickness_min: physical_thickness,
-                    physical_thickness_max: physical_thickness,
-                    optical_thickness_sum: optical_thickness,
-                    optical_thickness_min: optical_thickness,
-                    optical_thickness_max: optical_thickness,
-                });
+        if let Some(acc) = self.accums.last_mut() {
+            match material_id {
+                None => update_seg_slot(
+                    &mut acc.ray_seg_vacuum,
+                    None,
+                    physical_thickness,
+                    optical_thickness,
+                ),
+                Some(id) => {
+                    if id >= acc.ray_seg_by_mat.len() {
+                        acc.ray_seg_by_mat.resize(id + 1, None);
+                    }
+                    update_seg_slot(
+                        &mut acc.ray_seg_by_mat[id],
+                        Some(id),
+                        physical_thickness,
+                        optical_thickness,
+                    );
+                }
             }
         }
     }
 
+    #[inline]
     fn record_buildup_material(&mut self, material_id: Option<usize>) {
-        if let Some(res) = self.report.results.last_mut() {
-            *res.buildup_material_frequencies
-                .entry(material_id)
-                .or_insert(0) += 1;
+        if let Some(acc) = self.accums.last_mut() {
+            match material_id {
+                None => acc.buildup_freq_vacuum += 1,
+                Some(id) => {
+                    if id >= acc.buildup_freq_by_mat.len() {
+                        acc.buildup_freq_by_mat.resize(id + 1, 0);
+                    }
+                    acc.buildup_freq_by_mat[id] += 1;
+                }
+            }
         }
     }
 
+    #[inline]
     fn record_energy_group(
         &mut self,
         group_index: usize,
@@ -546,12 +730,11 @@ impl DoseCollector for DetailedCollector {
         uncollided_dose: f32,
         total_dose: f32,
     ) {
-        if let Some(res) = self.report.results.last_mut() {
-            if let Some(eg) = res
-                .energy_group_details
-                .iter_mut()
-                .find(|e| e.group_index == group_index)
-            {
+        if let Some(acc) = self.accums.last_mut() {
+            if group_index >= acc.energy_groups.len() {
+                acc.energy_groups.resize(group_index + 1, None);
+            }
+            if let Some(eg) = &mut acc.energy_groups[group_index] {
                 eg.count += 1;
                 eg.uncollided_flux_sum += uncollided_flux;
                 eg.uncollided_flux_min = eg.uncollided_flux_min.min(uncollided_flux);
@@ -566,7 +749,7 @@ impl DoseCollector for DetailedCollector {
                 eg.dose_rate_with_buildup_min = eg.dose_rate_with_buildup_min.min(total_dose);
                 eg.dose_rate_with_buildup_max = eg.dose_rate_with_buildup_max.max(total_dose);
             } else {
-                res.energy_group_details.push(EnergyGroupResult {
+                acc.energy_groups[group_index] = Some(EnergyGroupResult {
                     group_index,
                     energy_mev: self
                         .report
@@ -590,92 +773,29 @@ impl DoseCollector for DetailedCollector {
                     dose_rate_with_buildup_max: total_dose,
                 });
             }
-            res.total_dose_rate_uncollided += uncollided_dose;
-            res.total_dose_rate_with_buildup += total_dose;
+            acc.total_uncollided += uncollided_dose as f64;
+            acc.total_with_buildup += total_dose as f64;
         }
     }
 
     fn merge(&mut self, mut other: Self) {
-        for other_res in other.report.results {
-            if let Some(res) = self.report.results.iter_mut().find(|r| {
-                (r.position[0] - other_res.position[0]).abs() < 1e-4
-                    && (r.position[1] - other_res.position[1]).abs() < 1e-4
-                    && (r.position[2] - other_res.position[2]).abs() < 1e-4
+        for other_acc in other.accums {
+            if let Some(acc) = self.accums.iter_mut().find(|a| {
+                (a.position[0] - other_acc.position[0]).abs() < 1e-4
+                    && (a.position[1] - other_acc.position[1]).abs() < 1e-4
+                    && (a.position[2] - other_acc.position[2]).abs() < 1e-4
             }) {
-                res.total_dose_rate_uncollided += other_res.total_dose_rate_uncollided;
-                res.total_dose_rate_with_buildup += other_res.total_dose_rate_with_buildup;
-                for (name, count) in other_res.buildup_material_frequencies {
-                    *res.buildup_material_frequencies.entry(name).or_insert(0) += count;
-                }
-                for other_eg in other_res.energy_group_details {
-                    if let Some(eg) = res
-                        .energy_group_details
-                        .iter_mut()
-                        .find(|e| e.group_index == other_eg.group_index)
-                    {
-                        eg.count += other_eg.count;
-                        // Preserve non-zero energy from whichever side has it
-                        if eg.energy_mev == 0.0 {
-                            eg.energy_mev = other_eg.energy_mev;
-                        }
-                        eg.uncollided_flux_sum += other_eg.uncollided_flux_sum;
-                        eg.uncollided_flux_min =
-                            eg.uncollided_flux_min.min(other_eg.uncollided_flux_min);
-                        eg.uncollided_flux_max =
-                            eg.uncollided_flux_max.max(other_eg.uncollided_flux_max);
-                        eg.buildup_factor_sum += other_eg.buildup_factor_sum;
-                        eg.buildup_factor_min =
-                            eg.buildup_factor_min.min(other_eg.buildup_factor_min);
-                        eg.buildup_factor_max =
-                            eg.buildup_factor_max.max(other_eg.buildup_factor_max);
-                        eg.uncollided_dose_rate_sum += other_eg.uncollided_dose_rate_sum;
-                        eg.uncollided_dose_rate_min = eg
-                            .uncollided_dose_rate_min
-                            .min(other_eg.uncollided_dose_rate_min);
-                        eg.uncollided_dose_rate_max = eg
-                            .uncollided_dose_rate_max
-                            .max(other_eg.uncollided_dose_rate_max);
-                        eg.dose_rate_with_buildup_sum += other_eg.dose_rate_with_buildup_sum;
-                        eg.dose_rate_with_buildup_min = eg
-                            .dose_rate_with_buildup_min
-                            .min(other_eg.dose_rate_with_buildup_min);
-                        eg.dose_rate_with_buildup_max = eg
-                            .dose_rate_with_buildup_max
-                            .max(other_eg.dose_rate_with_buildup_max);
-                    } else {
-                        res.energy_group_details.push(other_eg);
-                    }
-                }
-
-                for other_seg in other_res.ray_path_summary {
-                    if let Some(seg) = res
-                        .ray_path_summary
-                        .iter_mut()
-                        .find(|s| s.material_id == other_seg.material_id)
-                    {
-                        seg.segments += other_seg.segments;
-                        seg.physical_thickness_sum += other_seg.physical_thickness_sum;
-                        seg.physical_thickness_min = seg
-                            .physical_thickness_min
-                            .min(other_seg.physical_thickness_min);
-                        seg.physical_thickness_max = seg
-                            .physical_thickness_max
-                            .max(other_seg.physical_thickness_max);
-                        seg.optical_thickness_sum += other_seg.optical_thickness_sum;
-                        seg.optical_thickness_min = seg
-                            .optical_thickness_min
-                            .min(other_seg.optical_thickness_min);
-                        seg.optical_thickness_max = seg
-                            .optical_thickness_max
-                            .max(other_seg.optical_thickness_max);
-                    } else {
-                        res.ray_path_summary.push(other_seg);
-                    }
-                }
+                acc.merge_from(other_acc);
             } else {
-                self.report.results.push(other_res);
+                self.accums.push(other_acc);
             }
         }
         self.report.warnings.append(&mut other.report.warnings);
+        // Keep `self.report.results` materialized for callers inspecting it directly.
+        self.report.results = self
+            .accums
+            .iter()
+            .map(|a| a.into_detector_result(&self.report.physics_data.energy_groups))
+            .collect();
     }
 }

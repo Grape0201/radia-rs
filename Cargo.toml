@@ -17,3 +17,11 @@ tracing = "0.1"
 
 criterion = "0.5.1"
 pprof = { version = "0.15", features = ["flamegraph", "criterion"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1

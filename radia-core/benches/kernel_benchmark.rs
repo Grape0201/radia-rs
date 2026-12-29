@@ -3,7 +3,10 @@ use glam::Vec3A;
 use pprof::criterion::{Output, PProfProfiler};
 use radia_core::buildup::GPBuildupProvider;
 use radia_core::csg::{Cell, FlatCSG, Instruction, World};
-use radia_core::kernel::{FastCollector, calculate_dose_rate, calculate_dose_rate_parallel};
+use radia_core::kernel::{
+    calculate_dose_rate, calculate_dose_rate_parallel, calculate_dose_rate_with_stats,
+    calculate_dose_rate_with_stats_parallel,
+};
 use radia_core::mass_attenuation::{DummyProvider, MaterialDef, MaterialRegistry};
 use radia_core::primitive::Primitive;
 use radia_core::source::{PointSource, generate_sphere_source};
@@ -143,7 +146,6 @@ fn benchmark_single(c: &mut Criterion) {
 
     c.bench_function("calculate_dose_rate", |b| {
         b.iter(|| {
-            let mut collector = FastCollector::default();
             calculate_dose_rate(
                 black_box(&physics_table),
                 black_box(&world),
@@ -151,7 +153,19 @@ fn benchmark_single(c: &mut Criterion) {
                 black_box(&intensity_by_group),
                 black_box(detector_position),
                 black_box(&sources),
-                &mut collector,
+            )
+        })
+    });
+
+    c.bench_function("calculate_dose_rate_with_stats", |b| {
+        b.iter(|| {
+            calculate_dose_rate_with_stats(
+                black_box(&physics_table),
+                black_box(&world),
+                black_box(&conversion_factors),
+                black_box(&intensity_by_group),
+                black_box(detector_position),
+                black_box(&sources),
             )
         })
     });
@@ -168,7 +182,6 @@ fn benchmark_parallel(c: &mut Criterion) {
     for &size in &chunk_sizes {
         group.bench_with_input(BenchmarkId::from_parameter(size), &size, |b, &s| {
             b.iter(|| {
-                let mut collector = FastCollector::default();
                 calculate_dose_rate_parallel(
                     black_box(&physics_table),
                     &world,
@@ -177,7 +190,6 @@ fn benchmark_parallel(c: &mut Criterion) {
                     detector_position,
                     &sources,
                     s,
-                    &mut collector,
                 )
             });
         });
@@ -308,7 +320,6 @@ fn benchmark_realistic_workloads(c: &mut Criterion) {
     let (world_gp, phys_gp, sources_gp, cf_gp, ibg_gp) = generate_large_env(false, 20, 50, 100);
     group.bench_function("100k_sphere_gp_parallel", |b| {
         b.iter(|| {
-            let mut collector = FastCollector::default();
             calculate_dose_rate_parallel(
                 black_box(&phys_gp),
                 &world_gp,
@@ -317,7 +328,20 @@ fn benchmark_realistic_workloads(c: &mut Criterion) {
                 detector_position,
                 &sources_gp,
                 4096,
-                &mut collector,
+            )
+        })
+    });
+
+    group.bench_function("100k_sphere_gp_with_stats_parallel", |b| {
+        b.iter(|| {
+            calculate_dose_rate_with_stats_parallel(
+                black_box(&phys_gp),
+                &world_gp,
+                &cf_gp,
+                &ibg_gp,
+                detector_position,
+                &sources_gp,
+                4096,
             )
         })
     });
@@ -326,7 +350,6 @@ fn benchmark_realistic_workloads(c: &mut Criterion) {
     let (world_no, phys_no, sources_no, cf_no, ibg_no) = generate_large_env(true, 20, 50, 100);
     group.bench_function("100k_sphere_no_buildup_parallel", |b| {
         b.iter(|| {
-            let mut collector = FastCollector::default();
             calculate_dose_rate_parallel(
                 black_box(&phys_no),
                 &world_no,
@@ -335,7 +358,20 @@ fn benchmark_realistic_workloads(c: &mut Criterion) {
                 detector_position,
                 &sources_no,
                 4096,
-                &mut collector,
+            )
+        })
+    });
+
+    group.bench_function("100k_sphere_no_buildup_with_stats_parallel", |b| {
+        b.iter(|| {
+            calculate_dose_rate_with_stats_parallel(
+                black_box(&phys_no),
+                &world_no,
+                &cf_no,
+                &ibg_no,
+                detector_position,
+                &sources_no,
+                4096,
             )
         })
     });
@@ -386,7 +422,6 @@ fn benchmark_realistic_workloads(c: &mut Criterion) {
     let cask_det = Vec3A::new(195.0, 0.0, 0.0);
     group.bench_function("100k_cask_5cyl_parallel", |b| {
         b.iter(|| {
-            let mut collector = FastCollector::default();
             calculate_dose_rate_parallel(
                 black_box(&phys_no),
                 &cask_world,
@@ -395,7 +430,6 @@ fn benchmark_realistic_workloads(c: &mut Criterion) {
                 cask_det,
                 &cask_sources,
                 4096,
-                &mut collector,
             )
         })
     });
@@ -446,7 +480,6 @@ fn benchmark_realistic_workloads(c: &mut Criterion) {
     let hc_det = Vec3A::new(310.0, 100.0, 0.0);
     group.bench_function("100k_hot_cell_rpp_parallel", |b| {
         b.iter(|| {
-            let mut collector = FastCollector::default();
             calculate_dose_rate_parallel(
                 black_box(&phys_no),
                 &hc_world,
@@ -455,7 +488,6 @@ fn benchmark_realistic_workloads(c: &mut Criterion) {
                 hc_det,
                 &hc_sources,
                 4096,
-                &mut collector,
             )
         })
     });

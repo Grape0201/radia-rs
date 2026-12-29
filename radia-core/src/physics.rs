@@ -186,6 +186,16 @@ impl MaterialPhysicsTable {
     }
 
     #[inline(always)]
+    pub fn num_materials(&self) -> usize {
+        self.num_materials
+    }
+
+    #[inline(always)]
+    pub fn num_groups(&self) -> usize {
+        self.num_groups
+    }
+
+    #[inline(always)]
     pub(crate) fn all_buildup_constant_one(&self) -> bool {
         self.all_buildup_constant_one
     }
@@ -248,41 +258,37 @@ impl MaterialPhysicsTable {
 
     #[cold]
     #[inline(never)]
-    fn eval_attenuated_buildup_x4_fallback(
+    fn eval_att_and_buildup_x4_fallback(
         &self,
         material_index: MaterialIndex,
         group_index: GroupIndex,
         ot: F32x4,
-    ) -> F32x4 {
+    ) -> (F32x4, F32x4) {
         let ots = ot.to_array();
-        let mut out = [0.0f32; 4];
+        let mut att = [0.0f32; 4];
+        let mut b = [0.0f32; 4];
         for k in 0..4 {
-            out[k] = (-ots[k]).exp() * self.get_buildup(material_index, group_index, ots[k]);
+            att[k] = (-ots[k]).exp();
+            b[k] = self.get_buildup(material_index, group_index, ots[k]);
         }
-        F32x4::from_array(out)
+        (F32x4::from_array(att), F32x4::from_array(b))
     }
 
-    /// Evaluates `exp(-ot) * B(ot)` across 4 lanes using SIMD transcendentals.
+    /// Evaluates `(exp(-ot), B(ot))` across 4 lanes in a single pass, reusing `exp(-ot)`.
     #[inline(always)]
-    pub(crate) fn eval_attenuated_buildup_x4(
+    pub(crate) fn eval_att_and_buildup_x4(
         &self,
         material_index: MaterialIndex,
         group_index: GroupIndex,
         ot: F32x4,
-    ) -> F32x4 {
+    ) -> (F32x4, F32x4) {
         debug_assert!(material_index < self.num_materials);
         debug_assert!(group_index < self.num_groups);
         let idx = material_index * self.num_groups + group_index;
         let exp_neg_ot = exp_f32x4(ot.neg());
 
         match self.prepared_buildup[idx] {
-            PreparedBuildup::Constant(v) => {
-                if v == 1.0 {
-                    exp_neg_ot
-                } else {
-                    exp_neg_ot.mul(F32x4::splat(v))
-                }
-            }
+            PreparedBuildup::Constant(v) => (exp_neg_ot, F32x4::splat(v)),
             PreparedBuildup::Taylor {
                 a,
                 one_minus_a,
@@ -292,12 +298,12 @@ impl MaterialPhysicsTable {
                 let t1 = exp_f32x4(ot.mul(F32x4::splat(neg_alpha1)));
                 let t2 = exp_f32x4(ot.mul(F32x4::splat(neg_alpha2)));
                 let b = t1.mul_add(F32x4::splat(a), t2.mul(F32x4::splat(one_minus_a)));
-                exp_neg_ot.mul(b)
+                (exp_neg_ot, b)
             }
             PreparedBuildup::Berger { c, d } => {
                 let e = exp_f32x4(ot.mul(F32x4::splat(d)));
                 let b = ot.mul(F32x4::splat(c)).mul_add(e, F32x4::splat(1.0));
-                exp_neg_ot.mul(b)
+                (exp_neg_ot, b)
             }
             PreparedBuildup::Gp {
                 a,
@@ -317,26 +323,18 @@ impl MaterialPhysicsTable {
                 let o_eps = F32x4::splat(O_EPSILON);
                 let t_eps = F32x4::splat(T_EPSILON);
 
-                // Avoid exp(ot) overflow producing inf * 0 = NaN on extreme optical thickness.
                 if ot.cmp_gt(F32x4::splat(80.0)).any() {
-                    return self.eval_attenuated_buildup_x4_fallback(
-                        material_index,
-                        group_index,
-                        ot,
-                    );
+                    return self.eval_att_and_buildup_x4_fallback(material_index, group_index, ot);
                 }
 
                 let ot_safe = ot.max(o_eps);
                 let x_pow_a = pow_f32x4(ot_safe, F32x4::splat(a));
-                // Reuse exp(-ot) instead of computing exp(ot) a second time.
                 let exp_pos_ot = one.div(exp_neg_ot);
 
                 let k_x = if xk_near_one {
                     F32x4::splat(c)
                         .mul_add(x_pow_a, F32x4::splat(d).mul_add(exp_pos_ot, F32x4::splat(b)))
                 } else if use_exp_tanh_identity {
-                    // Exact identity for z = ot / xk >= 0:
-                    // tanh(z) - 1 = -2 * exp(-2z) / (1 + exp(-2z))
                     let e2 = exp_f32x4(ot.mul(F32x4::splat(neg2_inv_xk)));
                     let term = e2
                         .mul(F32x4::splat(neg2_d_over_one_minus_xk))
@@ -349,13 +347,8 @@ impl MaterialPhysicsTable {
                     term.mul_add(exp_pos_ot, F32x4::splat(c).mul(x_pow_a))
                 };
 
-                // Fallback to scalar if any lane has non-positive k_x (unusual edge case).
                 if k_x.cmp_le(zero).any() {
-                    return self.eval_attenuated_buildup_x4_fallback(
-                        material_index,
-                        group_index,
-                        ot,
-                    );
+                    return self.eval_att_and_buildup_x4_fallback(material_index, group_index, ot);
                 }
 
                 let km1 = k_x.sub(one);
@@ -370,12 +363,33 @@ impl MaterialPhysicsTable {
                     one,
                     F32x4::select(k_near_1, b_linear, b_gp),
                 );
-                exp_neg_ot.mul(buildup)
+                (exp_neg_ot, buildup)
             }
             PreparedBuildup::Table(_) => {
-                self.eval_attenuated_buildup_x4_fallback(material_index, group_index, ot)
+                self.eval_att_and_buildup_x4_fallback(material_index, group_index, ot)
             }
         }
+    }
+
+    /// Evaluates `exp(-ot) * B(ot)` across 4 lanes using SIMD transcendentals.
+    #[inline(always)]
+    pub(crate) fn eval_attenuated_buildup_x4(
+        &self,
+        material_index: MaterialIndex,
+        group_index: GroupIndex,
+        ot: F32x4,
+    ) -> F32x4 {
+        let idx = material_index * self.num_groups + group_index;
+        if let PreparedBuildup::Constant(v) = self.prepared_buildup[idx] {
+            let exp_neg_ot = exp_f32x4(ot.neg());
+            return if v == 1.0 {
+                exp_neg_ot
+            } else {
+                exp_neg_ot.mul(F32x4::splat(v))
+            };
+        }
+        let (att, b) = self.eval_att_and_buildup_x4(material_index, group_index, ot);
+        att.mul(b)
     }
 
     /// Returns the raw linear attenuation coefficient data.
@@ -568,6 +582,32 @@ mod tests {
                         diff,
                         tol
                     );
+                }
+
+                let (att_v, b_v) = table.eval_att_and_buildup_x4(m_idx, 0, ot);
+                let att_arr = att_v.to_array();
+                let b_arr = b_v.to_array();
+                for k in 0..4 {
+                    let exp_att = (-chunk[k]).exp();
+                    let exp_b = model.calculate(chunk[k]);
+                    let att_tol = 1e-6f32.max(exp_att.abs() * 1e-5);
+                    assert!(
+                        (att_arr[k] - exp_att).abs() <= att_tol,
+                        "att model {m_idx} ot {}: got {:e} expected {:e}",
+                        chunk[k],
+                        att_arr[k],
+                        exp_att
+                    );
+                    if exp_b.is_finite() {
+                        let b_tol = 1e-5f32.max(exp_b.abs() * 1e-5);
+                        assert!(
+                            (b_arr[k] - exp_b).abs() <= b_tol,
+                            "buildup model {m_idx} ot {}: got {:e} expected {:e}",
+                            chunk[k],
+                            b_arr[k],
+                            exp_b
+                        );
+                    }
                 }
             }
         }

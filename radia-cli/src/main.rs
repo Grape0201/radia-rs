@@ -4,13 +4,11 @@ use radia_cli::{
     JsonMassAttenuationProvider, load_buildup_registry_from_file, load_material_registry_from_file,
 };
 use radia_core::buildup::{GPBuildupProvider, GPParams};
-use radia_core::csg::World;
-use radia_core::kernel::{DoseCollector, FastCollector, calculate_dose_rate_parallel};
+use radia_core::kernel::{calculate_dose_rate_parallel, calculate_dose_rate_with_stats_parallel};
 use radia_core::mass_attenuation::{MaterialIndex, MaterialRegistry};
 use radia_core::physics::MaterialPhysicsTable;
-use radia_core::source::PointSource;
-use radia_input::{DetectorInput, SimulationInput};
-use radia_report::DetailedCollector;
+use radia_input::SimulationInput;
+use radia_report::SimulationReport;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::{info, warn};
@@ -169,20 +167,24 @@ fn main() -> Result<()> {
 
     match args.collector {
         CollectorSub::Fast => {
-            let mut collector = FastCollector::default();
-            run_simulation(
-                &mut collector,
-                &physics_table,
-                &world,
-                &conversion_factors,
-                intensity_by_group,
-                &srcs,
-                &sim_input.detectors,
-                args.chunk_size,
-            );
+            for det in &sim_input.detectors {
+                let dose_rate = calculate_dose_rate_parallel(
+                    &physics_table,
+                    &world,
+                    &conversion_factors,
+                    intensity_by_group,
+                    glam::Vec3A::from(det.position),
+                    &srcs,
+                    args.chunk_size,
+                );
+                info!(
+                    "Detector '{}' at {:?}: Dose Rate = {:.6e}",
+                    det.name, det.position, dose_rate
+                );
+            }
         }
         CollectorSub::Detailed => {
-            let mut collector = DetailedCollector::new(
+            let mut report = SimulationReport::new(
                 &sim_input,
                 &physics_table,
                 &registry,
@@ -190,18 +192,29 @@ fn main() -> Result<()> {
                 args.input.to_string_lossy().to_string(),
             );
 
-            run_simulation(
-                &mut collector,
-                &physics_table,
-                &world,
-                &conversion_factors,
-                intensity_by_group,
-                &srcs,
-                &sim_input.detectors,
-                args.chunk_size,
-            );
+            for det in &sim_input.detectors {
+                let (dose_rate, stats) = calculate_dose_rate_with_stats_parallel(
+                    &physics_table,
+                    &world,
+                    &conversion_factors,
+                    intensity_by_group,
+                    glam::Vec3A::from(det.position),
+                    &srcs,
+                    args.chunk_size,
+                );
+                info!(
+                    "Detector '{}' at {:?}: Dose Rate = {:.6e}",
+                    det.name, det.position, dose_rate
+                );
+                report.add_detector_stats(
+                    det.position,
+                    &stats,
+                    &conversion_factors,
+                    intensity_by_group,
+                );
+            }
 
-            let markdown = collector.to_markdown();
+            let markdown = report.to_markdown();
             if let Err(e) = std::fs::write(&args.output_report, markdown) {
                 tracing::error!("Failed to write report to {:?}: {}", args.output_report, e);
             } else {
@@ -211,33 +224,4 @@ fn main() -> Result<()> {
     }
 
     Ok(())
-}
-
-/// Run the dose-rate calculation loop over all detectors using a generic collector.
-fn run_simulation<C: DoseCollector + Send + Default>(
-    collector: &mut C,
-    physics_table: &MaterialPhysicsTable,
-    world: &World,
-    conversion_factors: &[f32],
-    intensity_by_group: &[f32],
-    sources: &[PointSource],
-    detectors: &[DetectorInput],
-    chunk_size: usize,
-) {
-    for det in detectors {
-        let dose_rate = calculate_dose_rate_parallel(
-            physics_table,
-            world,
-            conversion_factors,
-            intensity_by_group,
-            glam::Vec3A::from(det.position),
-            sources,
-            chunk_size,
-            collector,
-        );
-        info!(
-            "Detector '{}' at {:?}: Dose Rate = {:.6e}",
-            det.name, det.position, dose_rate
-        );
-    }
 }

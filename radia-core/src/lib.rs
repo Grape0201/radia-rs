@@ -7,5 +7,6 @@ pub mod physics;
 pub mod primitive;
 pub(crate) mod simd_math;
 pub mod source;
+pub mod stats;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -97,6 +97,18 @@ mod imp {
             unsafe { Self(vmaxnmq_f32(self.0, rhs.0)) }
         }
 
+        /// Horizontal minimum across all 4 lanes (NaN-ignoring).
+        #[inline(always)]
+        pub fn horizontal_min(self) -> f32 {
+            unsafe { vminnmvq_f32(self.0) }
+        }
+
+        /// Horizontal maximum across all 4 lanes (NaN-ignoring).
+        #[inline(always)]
+        pub fn horizontal_max(self) -> f32 {
+            unsafe { vmaxnmvq_f32(self.0) }
+        }
+
         #[inline(always)]
         pub fn sqrt(self) -> Self {
             unsafe { Self(vsqrtq_f32(self.0)) }
@@ -314,6 +326,20 @@ mod imp {
                 let m = _mm_max_ps(a, b);
                 Self(_mm_or_ps(_mm_and_ps(b_is_nan, a), _mm_andnot_ps(b_is_nan, m)))
             }
+        }
+
+        /// Horizontal minimum across all 4 lanes (NaN-ignoring).
+        #[inline(always)]
+        pub fn horizontal_min(self) -> f32 {
+            let a = self.to_array();
+            a[0].min(a[1]).min(a[2].min(a[3]))
+        }
+
+        /// Horizontal maximum across all 4 lanes (NaN-ignoring).
+        #[inline(always)]
+        pub fn horizontal_max(self) -> f32 {
+            let a = self.to_array();
+            a[0].max(a[1]).max(a[2].max(a[3]))
         }
 
         #[inline(always)]
@@ -537,6 +563,14 @@ mod imp {
             ])
         }
         #[inline(always)]
+        pub fn horizontal_min(self) -> f32 {
+            self.0[0].min(self.0[1]).min(self.0[2].min(self.0[3]))
+        }
+        #[inline(always)]
+        pub fn horizontal_max(self) -> f32 {
+            self.0[0].max(self.0[1]).max(self.0[2].max(self.0[3]))
+        }
+        #[inline(always)]
         pub fn sqrt(self) -> Self {
             Self([
                 self.0[0].sqrt(),
@@ -670,6 +704,15 @@ impl Mask4 {
 }
 
 pub use imp::F32x4;
+
+impl F32x4 {
+    /// Horizontal sum of all 4 lanes promoted to `f64` to preserve precision across batches.
+    #[inline(always)]
+    pub fn horizontal_sum_f64(self) -> f64 {
+        let a = self.to_array();
+        (a[0] as f64 + a[1] as f64) + (a[2] as f64 + a[3] as f64)
+    }
+}
 
 /// High-accuracy SIMD `exp2(x)` with overflow/underflow clamping.
 #[inline(always)]
@@ -922,5 +965,19 @@ mod tests {
                 assert_rel_or_abs(got[k], expected, 1e-5, 1e-6, &format!("tanh({})", chunk[k]));
             }
         }
+    }
+
+    #[test]
+    fn test_horizontal_reductions() {
+        let v = F32x4::from_array([-3.5, 2.0, 10.25, -0.5]);
+        assert!((v.horizontal_sum_f64() - 8.25).abs() < 1e-12);
+        assert_eq!(v.horizontal_min(), -3.5);
+        assert_eq!(v.horizontal_max(), 10.25);
+
+        let infs = F32x4::from_array([f32::INFINITY, 4.0, f32::INFINITY, 1.5]);
+        assert_eq!(infs.horizontal_min(), 1.5);
+
+        let neginfs = F32x4::from_array([f32::NEG_INFINITY, -2.0, f32::NEG_INFINITY, -5.0]);
+        assert_eq!(neginfs.horizontal_max(), -2.0);
     }
 }

@@ -3,55 +3,11 @@ use rayon::prelude::*;
 
 use crate::csg::{CSG_CACHE_LEN, CsgEvaluator, EMPTY_CACHE_SENTINEL, World};
 use crate::mass_attenuation::MaterialIndex;
+use crate::physics::MaterialPhysicsTable;
 use crate::primitive::{BATCH_SIZE, RayBatch64};
 use crate::simd_math::{F32x4, exp_f32x4};
 use crate::source::PointSource;
-
-pub trait DoseCollector {
-    /// Set to `true` for collectors that discard all callbacks, enabling compile-time fast paths.
-    const IS_NOOP: bool = false;
-
-    fn begin_detector(&mut self, position: Vec3A);
-    fn begin_source(&mut self, position: Vec3A, intensity: f32);
-    fn record_ray_segment(
-        &mut self,
-        material_id: Option<MaterialIndex>,
-        physical_thickness: f32,
-        optical_thickness: f32,
-    );
-    fn record_buildup_material(&mut self, material_id: Option<MaterialIndex>);
-    fn record_energy_group(
-        &mut self,
-        group_index: usize,
-        uncollided_flux: f32,
-        buildup: f32,
-        uncollided_dose: f32,
-        total_dose: f32,
-    );
-    fn merge(&mut self, other: Self)
-    where
-        Self: Sized;
-}
-
-#[derive(Default)]
-pub struct FastCollector;
-
-impl DoseCollector for FastCollector {
-    const IS_NOOP: bool = true;
-
-    #[inline(always)]
-    fn begin_detector(&mut self, _: Vec3A) {}
-    #[inline(always)]
-    fn begin_source(&mut self, _: Vec3A, _: f32) {}
-    #[inline(always)]
-    fn record_ray_segment(&mut self, _: Option<MaterialIndex>, _: f32, _: f32) {}
-    #[inline(always)]
-    fn record_buildup_material(&mut self, _: Option<MaterialIndex>) {}
-    #[inline(always)]
-    fn record_energy_group(&mut self, _: usize, _: f32, _: f32, _: f32, _: f32) {}
-    #[inline(always)]
-    fn merge(&mut self, _: Self) {}
-}
+use crate::stats::{DetectorStats, SegStats};
 
 /// Reusable per-thread working buffers to eliminate heap allocations inside hot loops.
 pub(crate) struct KernelScratch {
@@ -59,9 +15,6 @@ pub(crate) struct KernelScratch {
     t_mins: Vec<f32>,
     t_maxs: Vec<f32>,
     events: Vec<u64>,
-    segments_buffer: Vec<(Option<MaterialIndex>, f32)>,
-    grouped_segments: Vec<(MaterialIndex, f32)>,
-    total_ots: Vec<f32>,
     ot_batch: Vec<f32>,
     csg_cache: [(u64, u16); CSG_CACHE_LEN],
 }
@@ -73,9 +26,6 @@ impl KernelScratch {
             t_mins: vec![f32::INFINITY; n_prims * BATCH_SIZE],
             t_maxs: vec![f32::NEG_INFINITY; n_prims * BATCH_SIZE],
             events: Vec::with_capacity(n_prims * 2),
-            segments_buffer: Vec::with_capacity(32),
-            grouped_segments: Vec::with_capacity(32),
-            total_ots: vec![0.0; num_groups],
             ot_batch: vec![0.0; num_groups * BATCH_SIZE],
             csg_cache: [(0u64, EMPTY_CACHE_SENTINEL); CSG_CACHE_LEN],
         }
@@ -87,9 +37,6 @@ impl KernelScratch {
         if self.t_mins.len() < range_len {
             self.t_mins.resize(range_len, f32::INFINITY);
             self.t_maxs.resize(range_len, f32::NEG_INFINITY);
-        }
-        if self.total_ots.len() < num_groups {
-            self.total_ots.resize(num_groups, 0.0);
         }
         let ot_len = num_groups * BATCH_SIZE;
         if self.ot_batch.len() < ot_len {
@@ -146,37 +93,11 @@ fn with_prefactors<R>(
     }
 }
 
-/// Determine the appropriate buildup material ID for a ray path.
+/// Select buildup material from the last two distinct contiguous material blocks.
 ///
 /// Rule:
-/// 1. Group segments into contiguous blocks of the same material.
-/// 2. Compare the last block (closest to detector) with the previous distinct material block.
-/// 3. If the previous block's optical thickness is larger than the last block's, adopt the previous material.
-pub fn select_buildup_material(
-    grouped_segments: &[(MaterialIndex, f32)],
-    mus: &[f32],
-    num_groups: usize,
-    ig: usize,
-) -> Option<MaterialIndex> {
-    if grouped_segments.is_empty() {
-        return None;
-    }
-
-    let last_idx = grouped_segments.len() - 1;
-    let (last_mat, last_len) = grouped_segments[last_idx];
-    let last_ot = mus[last_mat * num_groups + ig] * last_len;
-
-    if grouped_segments.len() >= 2 {
-        let (prev_mat, prev_len) = grouped_segments[last_idx - 1];
-        let prev_ot = mus[prev_mat * num_groups + ig] * prev_len;
-        if prev_ot > last_ot {
-            return Some(prev_mat);
-        }
-    }
-
-    Some(last_mat)
-}
-
+/// 1. Compare the last block (closest to detector) with the previous distinct material block.
+/// 2. If the previous block's optical thickness is strictly larger, adopt the previous material.
 #[inline(always)]
 fn select_buildup_from_last_two(
     last_mat: Option<MaterialIndex>,
@@ -188,8 +109,8 @@ fn select_buildup_from_last_two(
     ig: usize,
 ) -> Option<MaterialIndex> {
     let lm = last_mat?;
-    let last_ot = mu_data[lm * num_groups + ig] * last_len;
     if let Some(pm) = prev_mat {
+        let last_ot = mu_data[lm * num_groups + ig] * last_len;
         let prev_ot = mu_data[pm * num_groups + ig] * prev_len;
         if prev_ot > last_ot {
             return Some(pm);
@@ -198,31 +119,34 @@ fn select_buildup_from_last_two(
     Some(lm)
 }
 
-fn calculate_dose_rate_inner<C: DoseCollector>(
-    physics: &crate::physics::MaterialPhysicsTable,
+fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
+    physics: &MaterialPhysicsTable,
     world: &World,
     evaluator: &CsgEvaluator<'_>,
-    conversion_factors: &[f32],
-    intensity_by_group: &[f32],
     prefactors: &[f32],
     detector_position: Vec3A,
     sources: &[PointSource],
-    collector: &mut C,
+    mut stats: Option<&mut DetectorStats>,
     scratch: &mut KernelScratch,
 ) -> f64 {
     let mut total_dose = 0.0f64;
-    let num_groups = conversion_factors.len();
+    let num_groups = prefactors.len();
     let n_prims = world.primitives.len();
     let mu_data = physics.get_mu_data();
     let no_buildup = physics.all_buildup_constant_one();
+    let track_buildup_mat = COLLECT_STATS || !no_buildup;
+    let has_rpps = world.primitives.has_rpps();
 
     scratch.ensure_capacity(n_prims, num_groups);
 
-    if !C::IS_NOOP {
-        collector.begin_detector(detector_position);
+    if COLLECT_STATS {
+        let st = stats
+            .as_deref()
+            .expect("stats must be provided when COLLECT_STATS is true");
+        debug_assert!(st.segs.len() > physics.num_materials());
+        debug_assert!(st.buildup_freq.len() > physics.num_materials());
+        debug_assert!(st.groups.len() >= num_groups);
     }
-
-    let has_rpps = world.primitives.has_rpps();
 
     for source_batch in sources.chunks(BATCH_SIZE) {
         let batch_len = source_batch.len();
@@ -238,22 +162,27 @@ fn calculate_dose_rate_inner<C: DoseCollector>(
             );
         }
 
-        if C::IS_NOOP {
-            // Fast path: zero intermediate segment allocation, fused SoA SIMD physics evaluation.
-            let padded = (batch_len + 3) & !3;
-            if batch_len == BATCH_SIZE {
-                scratch.ot_batch[..num_groups * BATCH_SIZE].fill(0.0);
-            } else {
-                for ig in 0..num_groups {
-                    let base = ig * BATCH_SIZE;
-                    scratch.ot_batch[base..base + padded].fill(0.0);
-                }
+        let padded = (batch_len + 3) & !3;
+        if batch_len == BATCH_SIZE {
+            scratch.ot_batch[..num_groups * BATCH_SIZE].fill(0.0);
+        } else {
+            for ig in 0..num_groups {
+                let base = ig * BATCH_SIZE;
+                scratch.ot_batch[base..base + padded].fill(0.0);
             }
+        }
 
-            let mut last_mats = [None; BATCH_SIZE];
-            let mut last_lens = [0.0f32; BATCH_SIZE];
-            let mut prev_mats = [None; BATCH_SIZE];
-            let mut prev_lens = [0.0f32; BATCH_SIZE];
+        let mut last_mats = [None; BATCH_SIZE];
+        let mut last_lens = [0.0f32; BATCH_SIZE];
+        let mut prev_mats = [None; BATCH_SIZE];
+        let mut prev_lens = [0.0f32; BATCH_SIZE];
+
+        {
+            let segs: &mut [SegStats] = if COLLECT_STATS {
+                &mut stats.as_deref_mut().unwrap().segs
+            } else {
+                &mut []
+            };
 
             for i in 0..batch_len {
                 if !scratch.batch.valid[i] {
@@ -274,8 +203,12 @@ fn calculate_dose_rate_inner<C: DoseCollector>(
                     &mut scratch.events,
                     &mut scratch.csg_cache,
                     |mat_id, length| {
+                        if COLLECT_STATS {
+                            let slot = mat_id.map_or(0, |id| id + 1);
+                            segs[slot].record(length);
+                        }
                         if let Some(m_idx) = mat_id {
-                            if !no_buildup {
+                            if track_buildup_mat {
                                 if l_mat == Some(m_idx) {
                                     l_len += length;
                                 } else {
@@ -293,14 +226,16 @@ fn calculate_dose_rate_inner<C: DoseCollector>(
                     },
                 );
 
-                if !no_buildup {
+                if track_buildup_mat {
                     last_mats[i] = l_mat;
                     last_lens[i] = l_len;
                     prev_mats[i] = p_mat;
                     prev_lens[i] = p_len;
                 }
             }
+        }
 
+        if !COLLECT_STATS {
             let mut source_doses = [0.0f32; BATCH_SIZE];
 
             if no_buildup {
@@ -368,85 +303,212 @@ fn calculate_dose_rate_inner<C: DoseCollector>(
                 }
             }
         } else {
-            // Detailed collector path: reuses SoA intersections and compiled CSG sweep-line.
-            for (i, source) in source_batch.iter().enumerate() {
-                let src_pos = Vec3A::from(source.position);
-                collector.begin_source(src_pos, source.intensity);
-                if !scratch.batch.valid[i] {
-                    continue;
-                }
+            let st = stats.as_deref_mut().unwrap();
+            let geo_slice = &scratch.batch.inv_4pi_dist2;
+            let valid_slice = &scratch.batch.valid;
+            let all_valid = valid_slice[..batch_len].iter().all(|&v| v);
 
-                let ray_len = scratch.batch.ray_len[i];
-                scratch.segments_buffer.clear();
-                world.trace_ray_fast_soa(
-                    i,
-                    ray_len,
-                    &scratch.t_mins,
-                    &scratch.t_maxs,
-                    evaluator,
-                    &mut scratch.events,
-                    &mut scratch.csg_cache,
-                    |mat_id, length| scratch.segments_buffer.push((mat_id, length)),
-                );
+            if no_buildup {
+                for (ig, &pf) in prefactors.iter().enumerate() {
+                    let ot_slice = &scratch.ot_batch[ig * BATCH_SIZE..];
 
-                scratch.grouped_segments.clear();
-                scratch.total_ots[..num_groups].fill(0.0);
-                for &(mat_id, length) in &scratch.segments_buffer {
-                    if let Some(m_idx) = mat_id {
-                        if let Some(last) = scratch.grouped_segments.last_mut() {
-                            if last.0 == m_idx {
-                                last.1 += length;
-                            } else {
-                                scratch.grouped_segments.push((m_idx, length));
-                            }
-                        } else {
-                            scratch.grouped_segments.push((m_idx, length));
-                        }
-
-                        let mus = &mu_data[m_idx * num_groups..(m_idx + 1) * num_groups];
-                        for ig in 0..num_groups {
-                            scratch.total_ots[ig] += mus[ig] * length;
+                    for i in 0..batch_len {
+                        if all_valid || valid_slice[i] {
+                            let bm = select_buildup_from_last_two(
+                                last_mats[i],
+                                last_lens[i],
+                                prev_mats[i],
+                                prev_lens[i],
+                                mu_data,
+                                num_groups,
+                                ig,
+                            );
+                            st.buildup_freq[bm.map_or(0, |m| m + 1)] += 1;
                         }
                     }
-                    collector.record_ray_segment(mat_id, length, 0.0);
+
+                    let mut ga_sum4 = F32x4::splat(0.0);
+                    let mut ga_min4 = F32x4::splat(f32::INFINITY);
+                    let mut ga_max4 = F32x4::splat(f32::NEG_INFINITY);
+                    let mut s_ga_sum = 0.0f64;
+                    let mut s_ga_min = f32::INFINITY;
+                    let mut s_ga_max = f32::NEG_INFINITY;
+                    let mut valid_count = 0usize;
+
+                    for i in (0..batch_len).step_by(4) {
+                        if i + 4 <= batch_len
+                            && (all_valid
+                                || (valid_slice[i]
+                                    && valid_slice[i + 1]
+                                    && valid_slice[i + 2]
+                                    && valid_slice[i + 3]))
+                        {
+                            let ot4 = F32x4::load(&ot_slice[i..]);
+                            let att4 = exp_f32x4(ot4.neg());
+                            let geo4 = F32x4::load(&geo_slice[i..]);
+                            let ga4 = att4.mul(geo4);
+                            ga_sum4 = ga_sum4.add(ga4);
+                            ga_min4 = ga_min4.min(ga4);
+                            ga_max4 = ga_max4.max(ga4);
+                            valid_count += 4;
+                        } else {
+                            let end = (i + 4).min(batch_len);
+                            for k in i..end {
+                                if !all_valid && !valid_slice[k] {
+                                    continue;
+                                }
+                                let ga = (-ot_slice[k]).exp() * geo_slice[k];
+                                s_ga_sum += ga as f64;
+                                s_ga_min = s_ga_min.min(ga);
+                                s_ga_max = s_ga_max.max(ga);
+                                valid_count += 1;
+                            }
+                        }
+                    }
+
+                    if valid_count > 0 {
+                        let batch_ga_sum = ga_sum4.horizontal_sum_f64() + s_ga_sum;
+                        let batch_ga_min = ga_min4.horizontal_min().min(s_ga_min);
+                        let batch_ga_max = ga_max4.horizontal_max().max(s_ga_max);
+
+                        let g = &mut st.groups[ig];
+                        g.count += valid_count;
+                        g.geo_att_sum += batch_ga_sum;
+                        g.geo_att_min = g.geo_att_min.min(batch_ga_min);
+                        g.geo_att_max = g.geo_att_max.max(batch_ga_max);
+                        g.buildup_sum += valid_count as f64;
+                        g.buildup_min = g.buildup_min.min(1.0);
+                        g.buildup_max = g.buildup_max.max(1.0);
+                        g.geo_tot_sum += batch_ga_sum;
+                        g.geo_tot_min = g.geo_tot_min.min(batch_ga_min);
+                        g.geo_tot_max = g.geo_tot_max.max(batch_ga_max);
+
+                        total_dose += (pf as f64) * batch_ga_sum;
+                    }
                 }
+            } else {
+                let mut bmat = [None; BATCH_SIZE];
+                for (ig, &pf) in prefactors.iter().enumerate() {
+                    let ot_slice = &scratch.ot_batch[ig * BATCH_SIZE..];
 
-                let geo_src = scratch.batch.inv_4pi_dist2[i];
-                let mut source_dose = 0.0f32;
+                    for i in 0..batch_len {
+                        bmat[i] = select_buildup_from_last_two(
+                            last_mats[i],
+                            last_lens[i],
+                            prev_mats[i],
+                            prev_lens[i],
+                            mu_data,
+                            num_groups,
+                            ig,
+                        );
+                    }
 
-                for ig in 0..num_groups {
-                    let buildup_material_id = select_buildup_material(
-                        &scratch.grouped_segments,
-                        mu_data,
-                        num_groups,
-                        ig,
-                    );
-                    collector.record_buildup_material(buildup_material_id);
+                    let mut ga_sum4 = F32x4::splat(0.0);
+                    let mut ga_min4 = F32x4::splat(f32::INFINITY);
+                    let mut ga_max4 = F32x4::splat(f32::NEG_INFINITY);
+                    let mut b_sum4 = F32x4::splat(0.0);
+                    let mut b_min4 = F32x4::splat(f32::INFINITY);
+                    let mut b_max4 = F32x4::splat(f32::NEG_INFINITY);
+                    let mut gt_sum4 = F32x4::splat(0.0);
+                    let mut gt_min4 = F32x4::splat(f32::INFINITY);
+                    let mut gt_max4 = F32x4::splat(f32::NEG_INFINITY);
 
-                    let total_ot = scratch.total_ots[ig];
-                    let buildup = if let Some(mat_id) = buildup_material_id {
-                        physics.get_buildup(mat_id, ig, total_ot)
-                    } else {
-                        1.0
-                    };
-                    let material_attenuation = (-total_ot).exp();
+                    let mut s_ga_sum = 0.0f64;
+                    let mut s_ga_min = f32::INFINITY;
+                    let mut s_ga_max = f32::NEG_INFINITY;
+                    let mut s_b_sum = 0.0f64;
+                    let mut s_b_min = f32::INFINITY;
+                    let mut s_b_max = f32::NEG_INFINITY;
+                    let mut s_gt_sum = 0.0f64;
+                    let mut s_gt_min = f32::INFINITY;
+                    let mut s_gt_max = f32::NEG_INFINITY;
+                    let mut valid_count = 0usize;
 
-                    let uncollided_flux = material_attenuation * intensity_by_group[ig];
-                    let uncollided_dose = conversion_factors[ig] * uncollided_flux;
-                    let group_total_dose = uncollided_dose * buildup;
+                    for i in (0..batch_len).step_by(4) {
+                        if i + 4 <= batch_len
+                            && (all_valid
+                                || (valid_slice[i]
+                                    && valid_slice[i + 1]
+                                    && valid_slice[i + 2]
+                                    && valid_slice[i + 3]))
+                            && bmat[i] == bmat[i + 1]
+                            && bmat[i] == bmat[i + 2]
+                            && bmat[i] == bmat[i + 3]
+                        {
+                            let ot4 = F32x4::load(&ot_slice[i..]);
+                            let (att4, b4) = if let Some(mat_id) = bmat[i] {
+                                physics.eval_att_and_buildup_x4(mat_id, ig, ot4)
+                            } else {
+                                (exp_f32x4(ot4.neg()), F32x4::splat(1.0))
+                            };
+                            let geo4 = F32x4::load(&geo_slice[i..]);
+                            let ga4 = att4.mul(geo4);
+                            let gt4 = ga4.mul(b4);
 
-                    collector.record_energy_group(
-                        ig,
-                        uncollided_flux * geo_src,
-                        buildup,
-                        uncollided_dose * geo_src,
-                        group_total_dose * geo_src,
-                    );
+                            ga_sum4 = ga_sum4.add(ga4);
+                            ga_min4 = ga_min4.min(ga4);
+                            ga_max4 = ga_max4.max(ga4);
+                            b_sum4 = b_sum4.add(b4);
+                            b_min4 = b_min4.min(b4);
+                            b_max4 = b_max4.max(b4);
+                            gt_sum4 = gt_sum4.add(gt4);
+                            gt_min4 = gt_min4.min(gt4);
+                            gt_max4 = gt_max4.max(gt4);
 
-                    source_dose += prefactors[ig] * material_attenuation * buildup;
+                            st.buildup_freq[bmat[i].map_or(0, |m| m + 1)] += 4;
+                            valid_count += 4;
+                        } else {
+                            let end = (i + 4).min(batch_len);
+                            for k in i..end {
+                                if !all_valid && !valid_slice[k] {
+                                    continue;
+                                }
+                                let bm = bmat[k];
+                                st.buildup_freq[bm.map_or(0, |m| m + 1)] += 1;
+                                let total_ot = ot_slice[k];
+                                let att = (-total_ot).exp();
+                                let b = if let Some(mat_id) = bm {
+                                    physics.get_buildup(mat_id, ig, total_ot)
+                                } else {
+                                    1.0
+                                };
+                                let ga = att * geo_slice[k];
+                                let gt = ga * b;
+
+                                s_ga_sum += ga as f64;
+                                s_ga_min = s_ga_min.min(ga);
+                                s_ga_max = s_ga_max.max(ga);
+                                s_b_sum += b as f64;
+                                s_b_min = s_b_min.min(b);
+                                s_b_max = s_b_max.max(b);
+                                s_gt_sum += gt as f64;
+                                s_gt_min = s_gt_min.min(gt);
+                                s_gt_max = s_gt_max.max(gt);
+                                valid_count += 1;
+                            }
+                        }
+                    }
+
+                    if valid_count > 0 {
+                        let batch_ga_sum = ga_sum4.horizontal_sum_f64() + s_ga_sum;
+                        let batch_b_sum = b_sum4.horizontal_sum_f64() + s_b_sum;
+                        let batch_gt_sum = gt_sum4.horizontal_sum_f64() + s_gt_sum;
+
+                        let g = &mut st.groups[ig];
+                        g.count += valid_count;
+                        g.geo_att_sum += batch_ga_sum;
+                        g.geo_att_min = g.geo_att_min.min(ga_min4.horizontal_min().min(s_ga_min));
+                        g.geo_att_max = g.geo_att_max.max(ga_max4.horizontal_max().max(s_ga_max));
+                        g.buildup_sum += batch_b_sum;
+                        g.buildup_min = g.buildup_min.min(b_min4.horizontal_min().min(s_b_min));
+                        g.buildup_max = g.buildup_max.max(b_max4.horizontal_max().max(s_b_max));
+                        g.geo_tot_sum += batch_gt_sum;
+                        g.geo_tot_min = g.geo_tot_min.min(gt_min4.horizontal_min().min(s_gt_min));
+                        g.geo_tot_max = g.geo_tot_max.max(gt_max4.horizontal_max().max(s_gt_max));
+
+                        total_dose += (pf as f64) * batch_gt_sum;
+                    }
                 }
-
-                total_dose += (geo_src * source_dose) as f64;
             }
         }
     }
@@ -454,14 +516,14 @@ fn calculate_dose_rate_inner<C: DoseCollector>(
     total_dose
 }
 
+/// Calculates total dose rate at `detector_position` (fast path without statistics).
 pub fn calculate_dose_rate(
-    physics: &crate::physics::MaterialPhysicsTable,
+    physics: &MaterialPhysicsTable,
     world: &World,
     conversion_factors: &[f32],
     intensity_by_group: &[f32],
     detector_position: Vec3A,
     sources: &[PointSource],
-    collector: &mut impl DoseCollector,
 ) -> f32 {
     let num_groups = conversion_factors.len();
     let n_prims = world.primitives.len();
@@ -470,31 +532,29 @@ pub fn calculate_dose_rate(
 
     with_prefactors(conversion_factors, intensity_by_group, |prefactors| {
         with_kernel_scratch(n_prims, num_groups, needs_cache, |scratch| {
-            calculate_dose_rate_inner(
+            calculate_dose_rate_inner::<false>(
                 physics,
                 world,
                 &evaluator,
-                conversion_factors,
-                intensity_by_group,
                 prefactors,
                 detector_position,
                 sources,
-                collector,
+                None,
                 scratch,
             ) as f32
         })
     })
 }
 
-pub fn calculate_dose_rate_parallel<C: DoseCollector + Send + Default>(
-    physics: &crate::physics::MaterialPhysicsTable,
+/// Calculates total dose rate in parallel across source chunks (fast path without statistics).
+pub fn calculate_dose_rate_parallel(
+    physics: &MaterialPhysicsTable,
     world: &World,
     conversion_factors: &[f32],
     intensity_by_group: &[f32],
     detector_position: Vec3A,
     sources: &[PointSource],
     chunk_size: usize,
-    global_collector: &mut C,
 ) -> f32 {
     let num_groups = conversion_factors.len();
     let n_prims = world.primitives.len();
@@ -503,63 +563,107 @@ pub fn calculate_dose_rate_parallel<C: DoseCollector + Send + Default>(
     let chunk_size = chunk_size.max(1);
 
     with_prefactors(conversion_factors, intensity_by_group, |prefactors| {
-        if C::IS_NOOP {
-            let total_dose: f64 = sources
-                .par_chunks(chunk_size)
-                .map(|source_chunk| {
-                    with_kernel_scratch(n_prims, num_groups, needs_cache, |scratch| {
-                        let mut collector = C::default();
-                        calculate_dose_rate_inner(
+        let total_dose: f64 = sources
+            .par_chunks(chunk_size)
+            .map(|source_chunk| {
+                with_kernel_scratch(n_prims, num_groups, needs_cache, |scratch| {
+                    calculate_dose_rate_inner::<false>(
+                        physics,
+                        world,
+                        &evaluator,
+                        prefactors,
+                        detector_position,
+                        source_chunk,
+                        None,
+                        scratch,
+                    )
+                })
+            })
+            .sum();
+        total_dose as f32
+    })
+}
+
+/// Calculates total dose rate and aggregated `DetectorStats` at `detector_position`.
+pub fn calculate_dose_rate_with_stats(
+    physics: &MaterialPhysicsTable,
+    world: &World,
+    conversion_factors: &[f32],
+    intensity_by_group: &[f32],
+    detector_position: Vec3A,
+    sources: &[PointSource],
+) -> (f32, DetectorStats) {
+    let num_groups = conversion_factors.len();
+    let n_prims = world.primitives.len();
+    let evaluator = CsgEvaluator::build(world, sources.len());
+    let needs_cache = evaluator.needs_cache();
+    let mut stats = DetectorStats::new(physics.num_materials(), num_groups);
+
+    let total_dose = with_prefactors(conversion_factors, intensity_by_group, |prefactors| {
+        with_kernel_scratch(n_prims, num_groups, needs_cache, |scratch| {
+            calculate_dose_rate_inner::<true>(
+                physics,
+                world,
+                &evaluator,
+                prefactors,
+                detector_position,
+                sources,
+                Some(&mut stats),
+                scratch,
+            ) as f32
+        })
+    });
+
+    (total_dose, stats)
+}
+
+/// Calculates total dose rate and aggregated `DetectorStats` in parallel across source chunks.
+pub fn calculate_dose_rate_with_stats_parallel(
+    physics: &MaterialPhysicsTable,
+    world: &World,
+    conversion_factors: &[f32],
+    intensity_by_group: &[f32],
+    detector_position: Vec3A,
+    sources: &[PointSource],
+    chunk_size: usize,
+) -> (f32, DetectorStats) {
+    let num_materials = physics.num_materials();
+    let num_groups = conversion_factors.len();
+    let n_prims = world.primitives.len();
+    let evaluator = CsgEvaluator::build(world, sources.len());
+    let needs_cache = evaluator.needs_cache();
+    let chunk_size = chunk_size.max(1);
+
+    with_prefactors(conversion_factors, intensity_by_group, |prefactors| {
+        let (total_dose, merged_stats) = sources
+            .par_chunks(chunk_size)
+            .fold(
+                || (0.0f64, DetectorStats::new(num_materials, num_groups)),
+                |(mut dose_acc, mut stats), source_chunk| {
+                    dose_acc += with_kernel_scratch(n_prims, num_groups, needs_cache, |scratch| {
+                        calculate_dose_rate_inner::<true>(
                             physics,
                             world,
                             &evaluator,
-                            conversion_factors,
-                            intensity_by_group,
                             prefactors,
                             detector_position,
                             source_chunk,
-                            &mut collector,
+                            Some(&mut stats),
                             scratch,
                         )
-                    })
-                })
-                .sum();
-            total_dose as f32
-        } else {
-            let (total_dose, merged_collector) = sources
-                .par_chunks(chunk_size)
-                .fold(
-                    || (0.0f64, C::default()),
-                    |(mut dose_acc, mut collector), source_chunk| {
-                        dose_acc +=
-                            with_kernel_scratch(n_prims, num_groups, needs_cache, |scratch| {
-                                calculate_dose_rate_inner(
-                                    physics,
-                                    world,
-                                    &evaluator,
-                                    conversion_factors,
-                                    intensity_by_group,
-                                    prefactors,
-                                    detector_position,
-                                    source_chunk,
-                                    &mut collector,
-                                    scratch,
-                                )
-                            });
-                        (dose_acc, collector)
-                    },
-                )
-                .reduce(
-                    || (0.0f64, C::default()),
-                    |(dose_a, mut coll_a), (dose_b, coll_b)| {
-                        coll_a.merge(coll_b);
-                        (dose_a + dose_b, coll_a)
-                    },
-                );
+                    });
+                    (dose_acc, stats)
+                },
+            )
+            .reduce(
+                || (0.0f64, DetectorStats::new(num_materials, num_groups)),
+                |(dose_a, mut stats_a), (dose_b, stats_b)| {
+                    stats_a.merge_from(&stats_b);
+                    (dose_a + dose_b, stats_a)
+                },
+            );
 
-            global_collector.merge(merged_collector);
-            total_dose as f32
-        }
+        (total_dose as f32, merged_stats)
     })
 }
 
@@ -568,7 +672,6 @@ mod tests {
     use super::*;
     use crate::buildup::BuildupModel;
     use crate::csg::{Cell, FlatCSG, Instruction, PrimitiveStorage};
-    use crate::physics::MaterialPhysicsTable;
     use crate::primitive::{Primitive, Ray};
     use crate::source::generate_sphere_source;
     use glam::Vec3;
@@ -579,18 +682,41 @@ mod tests {
         MaterialPhysicsTable::generate_for_test(mu_data, buildup_models, 1, 1)
     }
 
-    fn reference_calculate_dose_rate(
+    fn select_buildup_reference(
+        grouped_segments: &[(MaterialIndex, f32)],
+        mus: &[f32],
+        num_groups: usize,
+        ig: usize,
+    ) -> Option<MaterialIndex> {
+        if grouped_segments.is_empty() {
+            return None;
+        }
+        let last_idx = grouped_segments.len() - 1;
+        let (last_mat, last_len) = grouped_segments[last_idx];
+        if grouped_segments.len() >= 2 {
+            let (prev_mat, prev_len) = grouped_segments[last_idx - 1];
+            let last_ot = mus[last_mat * num_groups + ig] * last_len;
+            let prev_ot = mus[prev_mat * num_groups + ig] * prev_len;
+            if prev_ot > last_ot {
+                return Some(prev_mat);
+            }
+        }
+        Some(last_mat)
+    }
+
+    fn reference_calculate_with_stats(
         physics: &MaterialPhysicsTable,
         world: &World,
         conversion_factors: &[f32],
         intensity_by_group: &[f32],
         detector_position: Vec3A,
         sources: &[PointSource],
-    ) -> f64 {
+    ) -> (f64, DetectorStats) {
         let num_groups = conversion_factors.len();
         let n_prims = world.primitives.len();
         let mu_data = physics.get_mu_data();
         let mut total_dose = 0.0f64;
+        let mut stats = DetectorStats::new(physics.num_materials(), num_groups);
         let mut ranges = vec![(f32::INFINITY, f32::NEG_INFINITY); n_prims];
         let mut segments = Vec::new();
         let mut grouped: Vec<(MaterialIndex, f32)> = Vec::new();
@@ -618,6 +744,7 @@ mod tests {
             grouped.clear();
             let mut total_ots = vec![0.0f32; num_groups];
             for &(mat_id, len) in &segments {
+                stats.segs[mat_id.map_or(0, |m| m + 1)].record(len);
                 if let Some(m) = mat_id {
                     if let Some(last) = grouped.last_mut() {
                         if last.0 == m {
@@ -634,19 +761,79 @@ mod tests {
                     }
                 }
             }
-            let geo = 1.0 / (4.0 * std::f32::consts::PI * dist_sq);
+            let geo_src = src.intensity / (4.0 * std::f32::consts::PI * dist_sq);
             let mut source_dose = 0.0f32;
             for ig in 0..num_groups {
-                let bmat = select_buildup_material(&grouped, mu_data, num_groups, ig);
+                let bmat = select_buildup_reference(&grouped, mu_data, num_groups, ig);
+                stats.buildup_freq[bmat.map_or(0, |m| m + 1)] += 1;
                 let ot = total_ots[ig];
+                let att = (-ot).exp();
                 let buildup = bmat
                     .map(|m| physics.get_buildup_model(m, ig).calculate(ot))
                     .unwrap_or(1.0);
-                source_dose += conversion_factors[ig] * intensity_by_group[ig] * (-ot).exp() * buildup;
+                let ga = att * geo_src;
+                let gt = ga * buildup;
+                let g = &mut stats.groups[ig];
+                g.count += 1;
+                g.geo_att_sum += ga as f64;
+                g.geo_att_min = g.geo_att_min.min(ga);
+                g.geo_att_max = g.geo_att_max.max(ga);
+                g.buildup_sum += buildup as f64;
+                g.buildup_min = g.buildup_min.min(buildup);
+                g.buildup_max = g.buildup_max.max(buildup);
+                g.geo_tot_sum += gt as f64;
+                g.geo_tot_min = g.geo_tot_min.min(gt);
+                g.geo_tot_max = g.geo_tot_max.max(gt);
+                source_dose += conversion_factors[ig] * intensity_by_group[ig] * att * buildup;
             }
-            total_dose += (src.intensity * geo * source_dose) as f64;
+            total_dose += (geo_src * source_dose) as f64;
         }
-        total_dose
+        (total_dose, stats)
+    }
+
+    fn assert_close(got: f64, expected: f64, label: &str) {
+        let diff = (got - expected).abs();
+        let tol = 1e-6f64.max(expected.abs() * 1e-5);
+        assert!(
+            diff <= tol,
+            "{label}: got {got:e}, expected {expected:e}, diff {diff:e}, tol {tol:e}"
+        );
+    }
+
+    fn assert_stats_match(got: &DetectorStats, expected: &DetectorStats, context: &str) {
+        assert_eq!(got.buildup_freq, expected.buildup_freq, "{context}: buildup_freq");
+        assert_eq!(got.segs.len(), expected.segs.len(), "{context}: segs len");
+        for (i, (g, e)) in got.segs.iter().zip(&expected.segs).enumerate() {
+            assert_eq!(g.segments, e.segments, "{context}: seg[{i}].segments");
+            if e.segments > 0 {
+                assert_close(g.phys_sum, e.phys_sum, &format!("{context}: seg[{i}].phys_sum"));
+                assert_close(
+                    g.phys_min as f64,
+                    e.phys_min as f64,
+                    &format!("{context}: seg[{i}].phys_min"),
+                );
+                assert_close(
+                    g.phys_max as f64,
+                    e.phys_max as f64,
+                    &format!("{context}: seg[{i}].phys_max"),
+                );
+            }
+        }
+        assert_eq!(got.groups.len(), expected.groups.len(), "{context}: groups len");
+        for (ig, (g, e)) in got.groups.iter().zip(&expected.groups).enumerate() {
+            assert_eq!(g.count, e.count, "{context}: group[{ig}].count");
+            if e.count > 0 {
+                assert_close(g.geo_att_sum, e.geo_att_sum, &format!("{context}: g[{ig}].ga_sum"));
+                assert_close(g.geo_att_min as f64, e.geo_att_min as f64, &format!("{context}: g[{ig}].ga_min"));
+                assert_close(g.geo_att_max as f64, e.geo_att_max as f64, &format!("{context}: g[{ig}].ga_max"));
+                assert_close(g.buildup_sum, e.buildup_sum, &format!("{context}: g[{ig}].b_sum"));
+                assert_close(g.buildup_min as f64, e.buildup_min as f64, &format!("{context}: g[{ig}].b_min"));
+                assert_close(g.buildup_max as f64, e.buildup_max as f64, &format!("{context}: g[{ig}].b_max"));
+                assert_close(g.geo_tot_sum, e.geo_tot_sum, &format!("{context}: g[{ig}].gt_sum"));
+                assert_close(g.geo_tot_min as f64, e.geo_tot_min as f64, &format!("{context}: g[{ig}].gt_min"));
+                assert_close(g.geo_tot_max as f64, e.geo_tot_max as f64, &format!("{context}: g[{ig}].gt_max"));
+            }
+        }
     }
 
     #[test]
@@ -667,7 +854,6 @@ mod tests {
         let conversion_factors = vec![1.0];
         let intensity_by_group = vec![1.0];
 
-        let mut collector = FastCollector::default();
         let dose = calculate_dose_rate(
             &physics,
             &world,
@@ -675,35 +861,51 @@ mod tests {
             &intensity_by_group,
             detector,
             &[source],
-            &mut collector,
         );
 
         let expected_geometric = 1.0 / (4.0 * std::f32::consts::PI * 100.0);
-        let expected_dose = 100.0 * expected_geometric * 1.0;
+        let expected_dose = 100.0 * expected_geometric;
         assert!((dose - expected_dose).abs() < 1e-6);
+
+        let (dose_stats, stats) = calculate_dose_rate_with_stats(
+            &physics,
+            &world,
+            &conversion_factors,
+            &intensity_by_group,
+            detector,
+            &[source],
+        );
+        assert!((dose_stats - expected_dose).abs() < 1e-6);
+        assert_eq!(stats.segs[0].segments, 1);
+        assert!((stats.segs[0].phys_sum - 10.0).abs() < 1e-5);
+        assert_eq!(stats.buildup_freq[0], 1);
+        assert_eq!(stats.groups[0].count, 1);
     }
 
     #[test]
-    fn test_select_buildup_material() {
-        let _num_groups = 1;
+    fn test_select_buildup_from_last_two() {
         let mu_data = vec![1.0, 2.0];
 
         assert_eq!(
-            select_buildup_material(&[(0, 10.0)], &mu_data, 1, 0),
+            select_buildup_from_last_two(Some(0), 10.0, None, 0.0, &mu_data, 1, 0),
             Some(0)
         );
         assert_eq!(
-            select_buildup_material(&[(0, 1.0), (1, 10.0)], &mu_data, 1, 0),
+            select_buildup_from_last_two(Some(1), 10.0, Some(0), 1.0, &mu_data, 1, 0),
             Some(1)
         );
         assert_eq!(
-            select_buildup_material(&[(0, 10.0), (1, 1.0)], &mu_data, 1, 0),
+            select_buildup_from_last_two(Some(1), 1.0, Some(0), 10.0, &mu_data, 1, 0),
             Some(0)
+        );
+        assert_eq!(
+            select_buildup_from_last_two(None, 0.0, None, 0.0, &mu_data, 1, 0),
+            None
         );
     }
 
     #[test]
-    fn test_kernel_parity_with_scalar_reference() {
+    fn test_kernel_and_stats_parity_with_scalar_reference() {
         let mut primitives = PrimitiveStorage::new();
         primitives.add(Primitive::Sphere {
             center: Vec3A::ZERO,
@@ -746,12 +948,32 @@ mod tests {
         };
         world.validate().unwrap();
 
-        let sources = generate_sphere_source(Vec3A::ZERO, 9.0, 6, 8, 10, 1.0);
         let detector = Vec3A::new(100.0, 5.0, -3.0);
+        // Mix regular rays, an invalid ray (coincident with detector), and rays that hit/miss the RPP
+        // to exercise partial batches (len % 4 != 0, len % 64 != 0), invalid lanes, and mixed bmat lanes.
+        let mut sources = generate_sphere_source(Vec3A::ZERO, 9.0, 6, 8, 10, 1.0);
+        sources.insert(
+            2,
+            PointSource {
+                position: Vec3::from(detector),
+                intensity: 5.0,
+            },
+        );
+        sources.push(PointSource {
+            position: Vec3::new(100.0, 40.0, 0.0),
+            intensity: 1.0,
+        });
+        sources.push(PointSource {
+            position: Vec3::new(0.0, 35.0, 0.0),
+            intensity: 1.0,
+        });
+        assert_ne!(sources.len() % 4, 0);
+        assert_ne!(sources.len() % BATCH_SIZE, 0);
+
         let cf = vec![1.0, 1.2, 0.8];
         let ibg = vec![0.5, 0.3, 0.2];
 
-        // Case 1: With G-P buildup (finite optical thicknesses)
+        // Case 1: With G-P buildup
         let mu_data = vec![0.02, 0.015, 0.01, 0.12, 0.09, 0.07];
         let gp_models = vec![
             BuildupModel::GeometricProgression {
@@ -798,38 +1020,25 @@ mod tests {
             },
         ];
         let phys_gp = MaterialPhysicsTable::generate_for_test(mu_data.clone(), gp_models, 2, 3);
-        let ref_gp = reference_calculate_dose_rate(&phys_gp, &world, &cf, &ibg, detector, &sources);
-        assert!(ref_gp.is_finite() && ref_gp > 0.0, "expected finite positive ref_gp, got {ref_gp}");
-        let got_gp_seq = calculate_dose_rate(
-            &phys_gp,
-            &world,
-            &cf,
-            &ibg,
-            detector,
-            &sources,
-            &mut FastCollector::default(),
-        );
-        let got_gp_par = calculate_dose_rate_parallel(
-            &phys_gp,
-            &world,
-            &cf,
-            &ibg,
-            detector,
-            &sources,
-            64,
-            &mut FastCollector::default(),
+        let (ref_gp, ref_stats_gp) =
+            reference_calculate_with_stats(&phys_gp, &world, &cf, &ibg, detector, &sources);
+        assert!(ref_gp.is_finite() && ref_gp > 0.0);
+
+        let fast_seq = calculate_dose_rate(&phys_gp, &world, &cf, &ibg, detector, &sources);
+        let fast_par =
+            calculate_dose_rate_parallel(&phys_gp, &world, &cf, &ibg, detector, &sources, 64);
+        let (stats_seq, got_stats_seq) =
+            calculate_dose_rate_with_stats(&phys_gp, &world, &cf, &ibg, detector, &sources);
+        let (stats_par, got_stats_par) = calculate_dose_rate_with_stats_parallel(
+            &phys_gp, &world, &cf, &ibg, detector, &sources, 64,
         );
 
-        let rel_seq = ((got_gp_seq as f64 - ref_gp) / ref_gp).abs();
-        let rel_par = ((got_gp_par as f64 - ref_gp) / ref_gp).abs();
-        assert!(
-            rel_seq < 1e-5,
-            "GP seq mismatch: got {got_gp_seq:e} ref {ref_gp:e} rel {rel_seq:e}"
-        );
-        assert!(
-            rel_par < 1e-5,
-            "GP par mismatch: got {got_gp_par:e} ref {ref_gp:e} rel {rel_par:e}"
-        );
+        assert_close(fast_seq as f64, ref_gp, "GP fast seq");
+        assert_close(fast_par as f64, ref_gp, "GP fast par");
+        assert_close(stats_seq as f64, ref_gp, "GP stats seq dose");
+        assert_close(stats_par as f64, ref_gp, "GP stats par dose");
+        assert_stats_match(&got_stats_seq, &ref_stats_gp, "GP seq stats");
+        assert_stats_match(&got_stats_par, &ref_stats_gp, "GP par stats");
 
         // Case 2: No buildup (Constant(1.0) fast path)
         let phys_no = MaterialPhysicsTable::generate_for_test(
@@ -838,20 +1047,29 @@ mod tests {
             2,
             3,
         );
-        let ref_no = reference_calculate_dose_rate(&phys_no, &world, &cf, &ibg, detector, &sources);
-        let got_no = calculate_dose_rate(
-            &phys_no,
-            &world,
-            &cf,
-            &ibg,
-            detector,
-            &sources,
-            &mut FastCollector::default(),
+        let (ref_no, ref_stats_no) =
+            reference_calculate_with_stats(&phys_no, &world, &cf, &ibg, detector, &sources);
+        let fast_no = calculate_dose_rate(&phys_no, &world, &cf, &ibg, detector, &sources);
+        let (stats_no_seq, got_no_seq) =
+            calculate_dose_rate_with_stats(&phys_no, &world, &cf, &ibg, detector, &sources);
+        let (stats_no_par, got_no_par) = calculate_dose_rate_with_stats_parallel(
+            &phys_no, &world, &cf, &ibg, detector, &sources, 64,
         );
-        let rel_no = ((got_no as f64 - ref_no) / ref_no).abs();
-        assert!(
-            rel_no < 1e-5,
-            "No-buildup mismatch: got {got_no:e} ref {ref_no:e} rel {rel_no:e}"
-        );
+
+        assert_close(fast_no as f64, ref_no, "No-buildup fast");
+        assert_close(stats_no_seq as f64, ref_no, "No-buildup stats seq dose");
+        assert_close(stats_no_par as f64, ref_no, "No-buildup stats par dose");
+        assert_stats_match(&got_no_seq, &ref_stats_no, "No-buildup seq stats");
+        assert_stats_match(&got_no_par, &ref_stats_no, "No-buildup par stats");
+
+        // Case 3: Empty sources
+        let (empty_seq, empty_stats_seq) =
+            calculate_dose_rate_with_stats(&phys_gp, &world, &cf, &ibg, detector, &[]);
+        let (empty_par, empty_stats_par) =
+            calculate_dose_rate_with_stats_parallel(&phys_gp, &world, &cf, &ibg, detector, &[], 64);
+        assert_eq!(empty_seq, 0.0);
+        assert_eq!(empty_par, 0.0);
+        assert!(empty_stats_seq.groups.iter().all(|g| g.count == 0));
+        assert!(empty_stats_par.groups.iter().all(|g| g.count == 0));
     }
 }

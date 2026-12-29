@@ -3,10 +3,11 @@ use glam::Vec3A;
 use pprof::criterion::{Output, PProfProfiler};
 use radia_core::buildup::GPBuildupProvider;
 use radia_core::csg::{Cell, FlatCSG, Instruction, PrimitiveStorage, World};
-use radia_core::kernel::{FastCollector, calculate_dose_rate};
+use radia_core::kernel::{calculate_dose_rate, calculate_dose_rate_with_stats};
 use radia_core::mass_attenuation::{DummyProvider, MaterialDef, MaterialRegistry};
 use radia_core::primitive::Primitive;
 use radia_core::source::{PointSource, generate_sphere_source};
+use radia_report::DetectorResult;
 use std::collections::HashMap;
 
 fn config_with_profiler() -> Criterion {
@@ -17,6 +18,7 @@ fn generate_test_environment() -> (
     World,
     radia_core::physics::MaterialPhysicsTable,
     Vec<PointSource>,
+    Vec<f32>,
     Vec<f32>,
     Vec<f32>,
 ) {
@@ -116,21 +118,21 @@ fn generate_test_environment() -> (
         world,
         physics_table,
         sources,
+        energy_groups,
         conversion_factors,
         intensity_by_group,
     )
 }
 
-fn benchmark_collector_comparison(c: &mut Criterion) {
-    let (world, physics_table, sources, conversion_factors, intensity_by_group) =
+fn benchmark_stats_comparison(c: &mut Criterion) {
+    let (world, physics_table, sources, energy_groups, conversion_factors, intensity_by_group) =
         generate_test_environment();
     let detector_position = Vec3A::new(100.0, 0.0, 0.0);
 
-    let mut group = c.benchmark_group("Dose_Collector_Comparisons");
+    let mut group = c.benchmark_group("Dose_Stats_Comparisons");
 
-    group.bench_function("1_fast_collector_abstraction", |b| {
+    group.bench_function("1_fast_dose_only", |b| {
         b.iter(|| {
-            let mut collector = FastCollector::default();
             calculate_dose_rate(
                 black_box(&physics_table),
                 black_box(&world),
@@ -138,23 +140,41 @@ fn benchmark_collector_comparison(c: &mut Criterion) {
                 black_box(&intensity_by_group),
                 black_box(detector_position),
                 black_box(&sources),
-                &mut collector,
             )
         })
     });
 
-    group.bench_function("2_detailed_collector", |b| {
+    group.bench_function("2_core_with_stats", |b| {
         b.iter(|| {
-            let mut collector = radia_report::DetailedCollector::default();
-            calculate_dose_rate(
+            calculate_dose_rate_with_stats(
                 black_box(&physics_table),
                 black_box(&world),
                 black_box(&conversion_factors),
                 black_box(&intensity_by_group),
                 black_box(detector_position),
                 black_box(&sources),
-                &mut collector,
             )
+        })
+    });
+
+    group.bench_function("3_core_with_stats_and_report_result", |b| {
+        b.iter(|| {
+            let (dose, stats) = calculate_dose_rate_with_stats(
+                black_box(&physics_table),
+                black_box(&world),
+                black_box(&conversion_factors),
+                black_box(&intensity_by_group),
+                black_box(detector_position),
+                black_box(&sources),
+            );
+            let result = DetectorResult::from_stats(
+                detector_position.into(),
+                &stats,
+                &energy_groups,
+                &conversion_factors,
+                &intensity_by_group,
+            );
+            (dose, result)
         })
     });
 
@@ -164,6 +184,6 @@ fn benchmark_collector_comparison(c: &mut Criterion) {
 criterion_group!(
     name = benches;
     config = config_with_profiler();
-    targets = benchmark_collector_comparison
+    targets = benchmark_stats_comparison
 );
 criterion_main!(benches);

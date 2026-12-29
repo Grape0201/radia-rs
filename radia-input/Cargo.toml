@@ -7,7 +7,6 @@ edition = "2024"
 radia-core = { path = "../radia-core" }
 glam.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 miette.workspace = true
@@ -16,5 +15,6 @@ garde = { version = "0.22", features = ["derive"] }
 nom = "8.0.0"
 
 [dev-dependencies]
+serde_json.workspace = true
 criterion.workspace = true
 pprof.workspace = true

@@ -1110,7 +1110,6 @@ dependencies = [
  "pprof",
  "rayon",
  "thiserror",
- "tracing",
 ]
 
 [[package]]

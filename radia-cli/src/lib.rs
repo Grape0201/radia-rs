@@ -291,4 +291,22 @@ mod tests {
 
         std::fs::remove_file(temp_path).unwrap();
     }
+
+    #[test]
+    fn test_bundled_buildup_registry() {
+        let provider = load_buildup_registry_from_file("../data/buildup.json")
+            .expect("Should load bundled data/buildup.json");
+        for mat in ["Water", "Air", "Concrete", "Iron", "Lead", "Tungsten"] {
+            let model = provider
+                .get_model(mat, 1.0)
+                .unwrap_or_else(|e| panic!("Missing 1.0 MeV GP params for {mat}: {e}"));
+            assert!(
+                matches!(
+                    model,
+                    radia_core::buildup::BuildupModel::GeometricProgression { .. }
+                ),
+                "Expected GeometricProgression for {mat}"
+            );
+        }
+    }
 }

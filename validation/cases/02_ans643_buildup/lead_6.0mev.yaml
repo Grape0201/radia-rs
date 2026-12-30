@@ -1,0 +1,52 @@
+# Validation Tier 2: ANSI/ANS-6.4.3 infinite-medium G-P buildup (Lead, 6.0 MeV)
+# Reference: NUREG/CR-5740 (ORNL/RSIC-49/R1, 1991) Table 3 (Table 4 for Air)
+# Evaluated mu = 4.97939400e-01 cm^-1 (from data/elements.json)
+
+world:
+  primitives:
+    - name: inf_medium
+      type: "SPH"
+      center: [0.0, 0.0, 0.0]
+      radius: 90.372443
+  cells:
+    - material_name: "Lead"
+      csg: "inf_medium"
+
+user_defined_materials:
+  Lead:
+    density: 11.34
+    composition:
+      82: 1.0
+
+dose_quantity:
+  buildup_alias_map:
+    "Lead": "Lead"
+  energy_groups: [6.0]
+  conversion_factors: [1.0]
+
+source:
+  type: "Point"
+  position: [0.0, 0.0, 0.0]
+  intensity: 1.0
+  energy_groups: [6.0]
+  intensity_by_group: [1.0]
+
+detectors:
+  - name: mfp_1
+    position: [2.008277, 0.0, 0.0]
+  - name: mfp_2
+    position: [4.016553, 0.0, 0.0]
+  - name: mfp_4
+    position: [8.033106, 0.0, 0.0]
+  - name: mfp_7
+    position: [14.057936, 0.0, 0.0]
+  - name: mfp_10
+    position: [20.082765, 0.0, 0.0]
+  - name: mfp_15
+    position: [30.124148, 0.0, 0.0]
+  - name: mfp_20
+    position: [40.165530, 0.0, 0.0]
+  - name: mfp_30
+    position: [60.248295, 0.0, 0.0]
+  - name: mfp_40
+    position: [80.331060, 0.0, 0.0]

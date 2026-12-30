@@ -1,0 +1,18 @@
+# Validation Tier 1: Unshielded Cs-137 (1 GBq) effective dose rate constant at 1 m
+# Reference: CNSC Radionuclide Information Booklet v4.0 (77.89 uSv/h per GBq, ICRP-116 AP)
+# Conversion factors: ICRP Publication 116 Table A.1 (AP) * 0.0036 [(uSv/h)/(photon/cm^2/s)]
+
+dose_quantity:
+  energy_groups: [0.6, 0.8, 1.0, 1.5]
+  conversion_factors: [0.010476, 0.013428, 0.016164, 0.022032]
+
+source:
+  type: "Point"
+  position: [0.0, 0.0, 0.0]
+  intensity: 8.51e8  # 1 GBq * 0.851 photons/decay (661.7 keV)
+  energy_groups: [0.6617]
+  intensity_by_group: [1.0]
+
+detectors:
+  - name: at_1m
+    position: [100.0, 0.0, 0.0]

@@ -1,0 +1,48 @@
+{
+  "source": "ANSI/ANS-6.6.1 Reference Problem II.1 (water-filled vertical cylinder, 12 ft dia x 35 ft high, 0.8 MeV, 30 MeV/s/cm3 = 37.5 photons/s/cm3 in air) and MicroShield published benchmark results.",
+  "units": "rad/yr",
+  "detector_height_ft": 3.0,
+  "detector_height_cm": 91.44,
+  "detectors": [
+    {
+      "name": "20ft",
+      "x_ft": 20.0,
+      "x_cm": 609.6,
+      "ans661_min": 0.6,
+      "ans661_max": 1.2,
+      "microshield": 0.7,
+      "microshield_mrad_per_h": 0.08043,
+      "required": true
+    },
+    {
+      "name": "50ft",
+      "x_ft": 50.0,
+      "x_cm": 1524.0,
+      "ans661_min": 0.12,
+      "ans661_max": 0.22,
+      "microshield": 0.16,
+      "microshield_mrad_per_h": 0.01791,
+      "required": true
+    },
+    {
+      "name": "200ft",
+      "x_ft": 200.0,
+      "x_cm": 6096.0,
+      "ans661_min": 0.0075,
+      "ans661_max": 0.015,
+      "microshield": null,
+      "microshield_mrad_per_h": null,
+      "required": false
+    },
+    {
+      "name": "500ft",
+      "x_ft": 500.0,
+      "x_cm": 15240.0,
+      "ans661_min": 0.00054,
+      "ans661_max": 0.0012,
+      "microshield": null,
+      "microshield_mrad_per_h": null,
+      "required": false
+    }
+  ]
+}

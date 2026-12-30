@@ -1,0 +1,61 @@
+# Validation Tier 2: ANSI/ANS-6.4.3 infinite-medium G-P buildup (Concrete, 1.0 MeV)
+# Reference: NUREG/CR-5740 (ORNL/RSIC-49/R1, 1991) Table 3 (Table 4 for Air)
+# Evaluated mu = 1.49980760e-01 cm^-1 (from data/elements.json)
+
+world:
+  primitives:
+    - name: inf_medium
+      type: "SPH"
+      center: [0.0, 0.0, 0.0]
+      radius: 300.038485
+  cells:
+    - material_name: "Concrete"
+      csg: "inf_medium"
+
+user_defined_materials:
+  Concrete:
+    density: 2.35
+    composition:
+      1: 0.0056
+      8: 0.4983
+      11: 0.0171
+      12: 0.0024
+      13: 0.0456
+      14: 0.3158
+      16: 0.0012
+      19: 0.0192
+      20: 0.0826
+      26: 0.0122
+
+dose_quantity:
+  buildup_alias_map:
+    "Concrete": "Concrete"
+  energy_groups: [1.0]
+  conversion_factors: [1.0]
+
+source:
+  type: "Point"
+  position: [0.0, 0.0, 0.0]
+  intensity: 1.0
+  energy_groups: [1.0]
+  intensity_by_group: [1.0]
+
+detectors:
+  - name: mfp_1
+    position: [6.667522, 0.0, 0.0]
+  - name: mfp_2
+    position: [13.335044, 0.0, 0.0]
+  - name: mfp_4
+    position: [26.670088, 0.0, 0.0]
+  - name: mfp_7
+    position: [46.672653, 0.0, 0.0]
+  - name: mfp_10
+    position: [66.675219, 0.0, 0.0]
+  - name: mfp_15
+    position: [100.012828, 0.0, 0.0]
+  - name: mfp_20
+    position: [133.350438, 0.0, 0.0]
+  - name: mfp_30
+    position: [200.025657, 0.0, 0.0]
+  - name: mfp_40
+    position: [266.700875, 0.0, 0.0]

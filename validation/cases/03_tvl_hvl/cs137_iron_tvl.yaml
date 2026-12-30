@@ -1,0 +1,62 @@
+# Validation Tier 3: Broad-beam HVL/TVL for CS137 in Iron (density 7.87 g/cm3)
+# Reference: CNSC Radionuclide Information Booklet v4.0 (2017)
+# 5-axis non-overlapping slab layout at fixed source-detector distance r = 100 cm.
+
+world:
+  primitives:
+    - name: slab_hvl1
+      type: "RPP"
+      min: [20.0, -10.0, -10.0]
+      max: [23.8000, 10.0, 10.0]
+    - name: slab_hvl12
+      type: "RPP"
+      min: [-25.7000, -10.0, -10.0]
+      max: [-20.0, 10.0, 10.0]
+    - name: slab_tvl1
+      type: "RPP"
+      min: [-10.0, 20.0, -10.0]
+      max: [10.0, 27.9000, 10.0]
+    - name: slab_tvl12
+      type: "RPP"
+      min: [-10.0, -33.0000, -10.0]
+      max: [10.0, -20.0, 10.0]
+  cells:
+    - material_name: "Iron"
+      csg: "slab_hvl1"
+    - material_name: "Iron"
+      csg: "slab_hvl12"
+    - material_name: "Iron"
+      csg: "slab_tvl1"
+    - material_name: "Iron"
+      csg: "slab_tvl12"
+
+user_defined_materials:
+  Iron:
+    density: 7.87
+    composition:
+      26: 1.0
+
+dose_quantity:
+  buildup_alias_map:
+    "Iron": "Iron"
+  energy_groups: [0.6, 0.8, 1.0, 1.5]
+  conversion_factors: [0.010476, 0.013428, 0.016164, 0.022032]
+
+source:
+  type: "Point"
+  position: [0.0, 0.0, 0.0]
+  intensity: 1.0
+  energy_groups: [0.6617]
+  intensity_by_group: [1.0]
+
+detectors:
+  - name: unshielded
+    position: [0.0, 0.0, 100.0]
+  - name: hvl1
+    position: [100.0, 0.0, 0.0]
+  - name: hvl12
+    position: [-100.0, 0.0, 0.0]
+  - name: tvl1
+    position: [0.0, 100.0, 0.0]
+  - name: tvl12
+    position: [0.0, -100.0, 0.0]

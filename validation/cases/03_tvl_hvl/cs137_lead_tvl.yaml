@@ -1,0 +1,62 @@
+# Validation Tier 3: Broad-beam HVL/TVL for CS137 in Lead (density 11.35 g/cm3)
+# Reference: CNSC Radionuclide Information Booklet v4.0 (2017)
+# 5-axis non-overlapping slab layout at fixed source-detector distance r = 100 cm.
+
+world:
+  primitives:
+    - name: slab_hvl1
+      type: "RPP"
+      min: [20.0, -10.0, -10.0]
+      max: [20.9400, 10.0, 10.0]
+    - name: slab_hvl12
+      type: "RPP"
+      min: [-21.6100, -10.0, -10.0]
+      max: [-20.0, 10.0, 10.0]
+    - name: slab_tvl1
+      type: "RPP"
+      min: [-10.0, 20.0, -10.0]
+      max: [10.0, 22.4000, 10.0]
+    - name: slab_tvl12
+      type: "RPP"
+      min: [-10.0, -24.4000, -10.0]
+      max: [10.0, -20.0, 10.0]
+  cells:
+    - material_name: "Lead"
+      csg: "slab_hvl1"
+    - material_name: "Lead"
+      csg: "slab_hvl12"
+    - material_name: "Lead"
+      csg: "slab_tvl1"
+    - material_name: "Lead"
+      csg: "slab_tvl12"
+
+user_defined_materials:
+  Lead:
+    density: 11.35
+    composition:
+      82: 1.0
+
+dose_quantity:
+  buildup_alias_map:
+    "Lead": "Lead"
+  energy_groups: [0.6, 0.8, 1.0, 1.5]
+  conversion_factors: [0.010476, 0.013428, 0.016164, 0.022032]
+
+source:
+  type: "Point"
+  position: [0.0, 0.0, 0.0]
+  intensity: 1.0
+  energy_groups: [0.6617]
+  intensity_by_group: [1.0]
+
+detectors:
+  - name: unshielded
+    position: [0.0, 0.0, 100.0]
+  - name: hvl1
+    position: [100.0, 0.0, 0.0]
+  - name: hvl12
+    position: [-100.0, 0.0, 0.0]
+  - name: tvl1
+    position: [0.0, 100.0, 0.0]
+  - name: tvl12
+    position: [0.0, -100.0, 0.0]

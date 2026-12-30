@@ -1,0 +1,70 @@
+{
+  "source": "CNSC Radionuclide Information Booklet v4.0 (Feb 2017); NCRP Report No. 49 (1976) equilibrium TVLs",
+  "note": "CNSC thicknesses computed for point source using NIST mu/rho + ANSI/ANS-6.4.3-1991 buildup (ordinary concrete 2.3 g/cm3; exact dose quantity not stated). Effective dose constants are ICRP 116 AP at 1 m in uSv/h per GBq.",
+  "dose_rate_constants_uSv_per_h_per_GBq": {
+    "cs137": 77.89,
+    "co60": 304.5
+  },
+  "cases": [
+    {
+      "nuclide": "cs137",
+      "material": "Lead",
+      "density": 11.35,
+      "HVL1_cm": 0.94,
+      "HVL2_cm": 0.67,
+      "TVL1_cm": 2.4,
+      "TVL2_cm": 2.0,
+      "NCRP49_TVL_cm": 2.1
+    },
+    {
+      "nuclide": "cs137",
+      "material": "Iron",
+      "density": 7.87,
+      "HVL1_cm": 3.8,
+      "HVL2_cm": 1.9,
+      "TVL1_cm": 7.9,
+      "TVL2_cm": 5.1,
+      "NCRP49_TVL_cm": 5.3
+    },
+    {
+      "nuclide": "cs137",
+      "material": "Concrete",
+      "density": 2.3,
+      "HVL1_cm": 12.1,
+      "HVL2_cm": 6.2,
+      "TVL1_cm": 25.5,
+      "TVL2_cm": 16.0,
+      "NCRP49_TVL_cm": 15.7
+    },
+    {
+      "nuclide": "co60",
+      "material": "Lead",
+      "density": 11.35,
+      "HVL1_cm": 2.0,
+      "HVL2_cm": 1.4,
+      "TVL1_cm": 5.0,
+      "TVL2_cm": 4.0,
+      "NCRP49_TVL_cm": 4.0
+    },
+    {
+      "nuclide": "co60",
+      "material": "Iron",
+      "density": 7.87,
+      "HVL1_cm": 4.3,
+      "HVL2_cm": 2.6,
+      "TVL1_cm": 9.9,
+      "TVL2_cm": 6.9,
+      "NCRP49_TVL_cm": 6.9
+    },
+    {
+      "nuclide": "co60",
+      "material": "Concrete",
+      "density": 2.3,
+      "HVL1_cm": 13.1,
+      "HVL2_cm": 8.1,
+      "TVL1_cm": 30.5,
+      "TVL2_cm": 21.1,
+      "NCRP49_TVL_cm": 20.6
+    }
+  ]
+}

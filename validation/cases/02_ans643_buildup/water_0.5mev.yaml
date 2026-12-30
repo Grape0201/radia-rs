@@ -1,0 +1,53 @@
+# Validation Tier 2: ANSI/ANS-6.4.3 infinite-medium G-P buildup (Water, 0.5 MeV)
+# Reference: NUREG/CR-5740 (ORNL/RSIC-49/R1, 1991) Table 3 (Table 4 for Air)
+# Evaluated mu = 9.68695878e-02 cm^-1 (from data/elements.json)
+
+world:
+  primitives:
+    - name: inf_medium
+      type: "SPH"
+      center: [0.0, 0.0, 0.0]
+      radius: 464.542082
+  cells:
+    - material_name: "Water"
+      csg: "inf_medium"
+
+user_defined_materials:
+  Water:
+    density: 1.0
+    composition:
+      1: 0.111898
+      8: 0.888102
+
+dose_quantity:
+  buildup_alias_map:
+    "Water": "Water"
+  energy_groups: [0.5]
+  conversion_factors: [1.0]
+
+source:
+  type: "Point"
+  position: [0.0, 0.0, 0.0]
+  intensity: 1.0
+  energy_groups: [0.5]
+  intensity_by_group: [1.0]
+
+detectors:
+  - name: mfp_1
+    position: [10.323157, 0.0, 0.0]
+  - name: mfp_2
+    position: [20.646315, 0.0, 0.0]
+  - name: mfp_4
+    position: [41.292630, 0.0, 0.0]
+  - name: mfp_7
+    position: [72.262102, 0.0, 0.0]
+  - name: mfp_10
+    position: [103.231574, 0.0, 0.0]
+  - name: mfp_15
+    position: [154.847361, 0.0, 0.0]
+  - name: mfp_20
+    position: [206.463148, 0.0, 0.0]
+  - name: mfp_30
+    position: [309.694721, 0.0, 0.0]
+  - name: mfp_40
+    position: [412.926295, 0.0, 0.0]

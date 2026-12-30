@@ -1,0 +1,44 @@
+# Validation Tier 1: Self-absorbing uniform water sphere (R=10 cm, 1.0 MeV, B=1)
+# Verified against high-order independent analytical integral.
+
+world:
+  primitives:
+    - name: water_sphere
+      type: "SPH"
+      center: [0.0, 0.0, 0.0]
+      radius: 10.0
+  cells:
+    - material_name: "Water"
+      csg: "water_sphere"
+
+user_defined_materials:
+  Water:
+    density: 1.0
+    composition:
+      1: 0.111898
+      8: 0.888102
+
+dose_quantity:
+  buildup_alias_map:
+    "Water": "none"
+  energy_groups: [1.0]
+  conversion_factors: [1.0]
+
+source:
+  type: "Sphere"
+  center: [0.0, 0.0, 0.0]
+  radius: 10.0
+  nd_r: 20
+  nd_theta: 24
+  nd_phi: 24
+  total_intensity: 1.0e6
+  energy_groups: [1.0]
+  intensity_by_group: [1.0]
+
+detectors:
+  - name: r_20cm
+    position: [20.0, 0.0, 0.0]
+  - name: r_50cm
+    position: [50.0, 0.0, 0.0]
+  - name: r_100cm
+    position: [100.0, 0.0, 0.0]

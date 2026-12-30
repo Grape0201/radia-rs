@@ -1,0 +1,64 @@
+# Validation Tier 4: ANSI/ANS-6.6.1 Reference Problem II.1
+# Water-filled vertical cylindrical tank in air (12 ft dia x 35 ft high, 0.8 MeV, 37.5 photons/s/cm^3)
+# Total source intensity = 4.203360e+09 photons/s
+# Conversion factor = 1.165731e-02 (rad/yr)/(photon/cm^2/s) [NIST dry air mu_en/rho=0.02882 cm^2/g]
+
+world:
+  primitives:
+    - name: tank
+      type: "CYL"
+      center: [0.0, 0.0, 533.40]
+      vector: [0.0, 0.0, 1066.80]
+      radius: 182.88
+    - name: air_world
+      type: "SPH"
+      center: [0.0, 0.0, 533.40]
+      radius: 20000.0
+  cells:
+    - material_name: "Water"
+      csg: "tank"
+    - material_name: "Air"
+      csg: "air_world - tank"
+
+user_defined_materials:
+  Water:
+    density: 1.0
+    composition:
+      1: 0.111898
+      8: 0.888102
+  Air:
+    density: 0.00122
+    composition:
+      6: 0.000124
+      7: 0.755268
+      8: 0.231781
+      18: 0.012827
+
+dose_quantity:
+  buildup_alias_map:
+    "Water": "Water"
+    "Air": "Air"
+  energy_groups: [0.8]
+  conversion_factors: [1.16573094e-02]
+
+source:
+  type: "Cylinder"
+  start: [0.0, 0.0, 0.0]
+  axis: [0.0, 0.0, 1066.80]
+  radius: 182.88
+  nd_r: 20
+  nd_c: 24
+  nd_h: 40
+  total_intensity: 4.203360e+09
+  energy_groups: [0.8]
+  intensity_by_group: [1.0]
+
+detectors:
+  - name: 20ft
+    position: [609.6, 0.0, 91.44]
+  - name: 50ft
+    position: [1524.0, 0.0, 91.44]
+  - name: 200ft
+    position: [6096.0, 0.0, 91.44]
+  - name: 500ft
+    position: [15240.0, 0.0, 91.44]

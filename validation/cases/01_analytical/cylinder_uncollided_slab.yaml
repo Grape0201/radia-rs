@@ -1,0 +1,53 @@
+# Validation Tier 1: Uniform water cylinder (R=10 cm, H=40 cm) behind 5 cm Iron slab (1.0 MeV, B=1)
+# Verified against independent 3D midpoint quadrature in run_validation.py.
+
+world:
+  primitives:
+    - name: water_cyl
+      type: "CYL"
+      center: [0.0, 0.0, 0.0]
+      vector: [0.0, 0.0, 40.0]
+      radius: 10.0
+    - name: iron_slab
+      type: "RPP"
+      min: [15.0, -100.0, -100.0]
+      max: [20.0, 100.0, 100.0]
+  cells:
+    - material_name: "Water"
+      csg: "water_cyl"
+    - material_name: "Iron"
+      csg: "iron_slab"
+
+user_defined_materials:
+  Water:
+    density: 1.0
+    composition:
+      1: 0.111898
+      8: 0.888102
+  Iron:
+    density: 7.87
+    composition:
+      26: 1.0
+
+dose_quantity:
+  buildup_alias_map:
+    "Water": "none"
+    "Iron": "none"
+  energy_groups: [1.0]
+  conversion_factors: [1.0]
+
+source:
+  type: "Cylinder"
+  start: [0.0, 0.0, -20.0]
+  axis: [0.0, 0.0, 40.0]
+  radius: 10.0
+  nd_r: 12
+  nd_c: 24
+  nd_h: 24
+  total_intensity: 1.0e6
+  energy_groups: [1.0]
+  intensity_by_group: [1.0]
+
+detectors:
+  - name: behind_slab
+    position: [50.0, 0.0, 0.0]

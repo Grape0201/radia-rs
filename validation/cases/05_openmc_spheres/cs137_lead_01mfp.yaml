@@ -1,0 +1,40 @@
+# Validation Tier 5: OpenMC v1.14 concentric spherical shell (cs137_lead_01mfp)
+# Cs-137 (0.661657 MeV, 3.7e10 Bq * 0.851), cavity r=1.0 cm, outer r=1.793586 cm, detector r=100.0 cm
+# Output units: dry-air collision kerma rate [uGy/h]
+
+world:
+  primitives:
+    - name: cavity
+      type: "SPH"
+      center: [0.0, 0.0, 0.0]
+      radius: 1.0000
+    - name: outer_shield
+      type: "SPH"
+      center: [0.0, 0.0, 0.0]
+      radius: 1.79358645
+  cells:
+    - material_name: "Lead"
+      csg: "outer_shield - cavity"
+
+user_defined_materials:
+  Lead:
+    density: 11.34
+    composition:
+      82: 1.0
+
+dose_quantity:
+  buildup_alias_map:
+    "Lead": "Lead"
+  energy_groups: [0.661657]
+  conversion_factors: [1.1176747053e-02]
+
+source:
+  type: "Point"
+  position: [0.0, 0.0, 0.0]
+  intensity: 3.148700e+10
+  energy_groups: [0.661657]
+  intensity_by_group: [1.0]
+
+detectors:
+  - name: at_100cm
+    position: [100.0000, 0.0, 0.0]

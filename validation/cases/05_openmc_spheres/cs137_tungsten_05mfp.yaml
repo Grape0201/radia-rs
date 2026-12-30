@@ -1,0 +1,40 @@
+# Validation Tier 5: OpenMC v1.14 concentric spherical shell (cs137_tungsten_05mfp)
+# Cs-137 (0.661657 MeV, 3.7e10 Bq * 0.851), cavity r=1.0 cm, outer r=3.634502 cm, detector r=100.0 cm
+# Output units: dry-air collision kerma rate [uGy/h]
+
+world:
+  primitives:
+    - name: cavity
+      type: "SPH"
+      center: [0.0, 0.0, 0.0]
+      radius: 1.0000
+    - name: outer_shield
+      type: "SPH"
+      center: [0.0, 0.0, 0.0]
+      radius: 3.63450221
+  cells:
+    - material_name: "Tungsten"
+      csg: "outer_shield - cavity"
+
+user_defined_materials:
+  Tungsten:
+    density: 19.254
+    composition:
+      74: 1.0
+
+dose_quantity:
+  buildup_alias_map:
+    "Tungsten": "Tungsten"
+  energy_groups: [0.661657]
+  conversion_factors: [1.1176747053e-02]
+
+source:
+  type: "Point"
+  position: [0.0, 0.0, 0.0]
+  intensity: 3.148700e+10
+  energy_groups: [0.661657]
+  intensity_by_group: [1.0]
+
+detectors:
+  - name: at_100cm
+    position: [100.0000, 0.0, 0.0]

@@ -1,0 +1,49 @@
+# Validation Tier 5: OpenMC v1.14 concentric spherical shell (cs137_concrete_ordinary_01mfp)
+# Cs-137 (0.661657 MeV, 3.7e10 Bq * 0.851), cavity r=1.0 cm, outer r=6.288973 cm, detector r=100.0 cm
+# Output units: dry-air collision kerma rate [uGy/h]
+
+world:
+  primitives:
+    - name: cavity
+      type: "SPH"
+      center: [0.0, 0.0, 0.0]
+      radius: 1.0000
+    - name: outer_shield
+      type: "SPH"
+      center: [0.0, 0.0, 0.0]
+      radius: 6.28897322
+  cells:
+    - material_name: "Concrete"
+      csg: "outer_shield - cavity"
+
+user_defined_materials:
+  Concrete:
+    density: 2.4
+    composition:
+      1: 0.0221
+      6: 0.002484
+      8: 0.57493
+      11: 0.015208
+      12: 0.001266
+      13: 0.019953
+      14: 0.304627
+      19: 0.010045
+      20: 0.042951
+      26: 0.006435
+
+dose_quantity:
+  buildup_alias_map:
+    "Concrete": "Concrete"
+  energy_groups: [0.661657]
+  conversion_factors: [1.1176747053e-02]
+
+source:
+  type: "Point"
+  position: [0.0, 0.0, 0.0]
+  intensity: 3.148700e+10
+  energy_groups: [0.661657]
+  intensity_by_group: [1.0]
+
+detectors:
+  - name: at_100cm
+    position: [100.0000, 0.0, 0.0]

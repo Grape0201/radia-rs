@@ -1,12 +1,14 @@
-use crate::buildup::{BuildupModel, BuildupProvider, BuildupProviderError};
+use crate::buildup::{
+    BuildupModel, BuildupProvider, BuildupProviderError, GP_INV_DENOM_F32, GP_INV_DENOM_F64,
+    GP_TANH_NEG2_F32, GP_TANH_NEG2_F64,
+};
 use crate::constants::{O_EPSILON, T_EPSILON};
 use crate::mass_attenuation::{
     GroupIndex, MassAttenuationProvider, MassAttenuationProviderError, MaterialIndex,
     MaterialRegistry,
 };
 use crate::simd_math::{
-    F32x4, F32x8, exp_f32x4, exp_f32x8, exp_neg_and_pos_f32x4, exp_neg_f32x4, exp_neg_f32x8,
-    pow_f32x4,
+    F32x4, F32x8, exp_f32x4, exp_f32x8, exp_neg_f32x4, exp_neg_f32x8, pow_f32x4, tanh_f32x4,
 };
 
 use std::collections::HashMap;
@@ -50,11 +52,12 @@ fn eval_model_f64(model: &BuildupModel, x: f64) -> Option<f64> {
             let c = *c as f64;
             let d = *d as f64;
             let xk = *xk as f64;
-            let k_x = if (xk - 1.0).abs() < T_EPSILON as f64 {
-                c * x.powf(a) + d * x.exp() + b
+            let tanh_term = if xk.abs() < T_EPSILON as f64 {
+                0.0
             } else {
-                c * x.powf(a) + d * (((x / xk).tanh() - 1.0) / (1.0 - xk)) * x.exp()
+                ((x / xk - 2.0).tanh() - GP_TANH_NEG2_F64) * GP_INV_DENOM_F64
             };
+            let k_x = c * x.powf(a) + d * tanh_term;
             if !k_x.is_finite() || k_x <= 0.0 {
                 return None;
             }
@@ -278,16 +281,10 @@ pub(crate) enum PreparedBuildup {
     },
     Gp {
         a: f32,
-        b: f32,
         b_minus_1: f32,
         c: f32,
-        d: f32,
         inv_xk: f32,
-        d_over_one_minus_xk: f32,
-        neg2_inv_xk: f32,
-        neg2_d_over_one_minus_xk: f32,
-        xk_near_one: bool,
-        use_exp_tanh_identity: bool,
+        d_scaled: f32,
     },
     Table(usize),
 }
@@ -304,34 +301,19 @@ impl PreparedBuildup {
             },
             BuildupModel::Berger { c, d } => Self::Berger { c, d },
             BuildupModel::GeometricProgression { a, b, c, d, xk } => {
-                let xk_near_one = (xk - 1.0).abs() < T_EPSILON;
-                let inv_xk = if xk_near_one || xk == 0.0 {
+                let xk_near_zero = xk.abs() < T_EPSILON;
+                let inv_xk = if xk_near_zero { 0.0 } else { 1.0 / xk };
+                let d_scaled = if xk_near_zero {
                     0.0
                 } else {
-                    1.0 / xk
+                    d * GP_INV_DENOM_F32
                 };
-                let d_over_one_minus_xk = if xk_near_one { 0.0 } else { d / (1.0 - xk) };
-                let use_exp_tanh_identity = !xk_near_one && xk > 0.0;
                 Self::Gp {
                     a,
-                    b,
                     b_minus_1: b - 1.0,
                     c,
-                    d,
                     inv_xk,
-                    d_over_one_minus_xk,
-                    neg2_inv_xk: if use_exp_tanh_identity {
-                        -2.0 * inv_xk
-                    } else {
-                        0.0
-                    },
-                    neg2_d_over_one_minus_xk: if use_exp_tanh_identity {
-                        -2.0 * d_over_one_minus_xk
-                    } else {
-                        0.0
-                    },
-                    xk_near_one,
-                    use_exp_tanh_identity,
+                    d_scaled,
                 }
             }
             BuildupModel::Table { .. } => Self::Table(index),
@@ -477,24 +459,21 @@ impl MaterialPhysicsTable {
             }
             PreparedBuildup::Gp {
                 a,
-                b,
                 b_minus_1,
                 c,
-                d,
                 inv_xk,
-                d_over_one_minus_xk,
-                xk_near_one,
-                ..
+                d_scaled,
             } => {
                 let x = optical_thickness;
                 if x <= O_EPSILON {
                     return 1.0;
                 }
-                let k_x = if xk_near_one {
-                    c * x.powf(a) + d * x.exp() + b
+                let tanh_term = if d_scaled == 0.0 {
+                    0.0
                 } else {
-                    c * x.powf(a) + d_over_one_minus_xk * ((x * inv_xk).tanh() - 1.0) * x.exp()
+                    (x * inv_xk - 2.0).tanh() - GP_TANH_NEG2_F32
                 };
+                let k_x = c * x.powf(a) + d_scaled * tanh_term;
                 if (k_x - 1.0).abs() < T_EPSILON {
                     1.0 + b_minus_1 * x
                 } else {
@@ -613,16 +592,10 @@ impl MaterialPhysicsTable {
             }
             PreparedBuildup::Gp {
                 a,
-                b,
                 b_minus_1,
                 c,
-                d,
                 inv_xk,
-                d_over_one_minus_xk,
-                neg2_inv_xk,
-                neg2_d_over_one_minus_xk,
-                xk_near_one,
-                use_exp_tanh_identity,
+                d_scaled,
             } => {
                 let zero = F32x4::splat(0.0);
                 let one = F32x4::splat(1.0);
@@ -635,22 +608,17 @@ impl MaterialPhysicsTable {
 
                 let ot_safe = ot.max(o_eps);
                 let x_pow_a = pow_f32x4(ot_safe, F32x4::splat(a));
-                let (exp_neg_ot, exp_pos_ot) = exp_neg_and_pos_f32x4(ot);
+                let exp_neg_ot = exp_neg_f32x4(ot);
 
-                let k_x = if xk_near_one {
-                    F32x4::splat(c)
-                        .mul_add(x_pow_a, F32x4::splat(d).mul_add(exp_pos_ot, F32x4::splat(b)))
-                } else if use_exp_tanh_identity {
-                    let e2 = exp_f32x4(ot.mul(F32x4::splat(neg2_inv_xk)));
-                    let term = e2
-                        .mul(F32x4::splat(neg2_d_over_one_minus_xk))
-                        .div(one.add(e2));
-                    term.mul_add(exp_pos_ot, F32x4::splat(c).mul(x_pow_a))
+                let k_x = if d_scaled == 0.0 {
+                    F32x4::splat(c).mul(x_pow_a)
                 } else {
-                    let e2 = exp_f32x4(ot.mul(F32x4::splat(-2.0 * inv_xk)));
-                    let th = e2.sub(one).div(e2.add(one));
-                    let term = th.sub(one).mul(F32x4::splat(d_over_one_minus_xk));
-                    term.mul_add(exp_pos_ot, F32x4::splat(c).mul(x_pow_a))
+                    let tanh_term = tanh_f32x4(
+                        ot.mul(F32x4::splat(inv_xk)).sub(F32x4::splat(2.0)),
+                    )
+                    .sub(F32x4::splat(GP_TANH_NEG2_F32));
+                    F32x4::splat(d_scaled)
+                        .mul_add(tanh_term, F32x4::splat(c).mul(x_pow_a))
                 };
 
                 if k_x.cmp_le(zero).any() {
@@ -884,8 +852,16 @@ mod tests {
                 d: 0.04,
                 xk: 14.4,
             },
+            // Standard ANSI/ANS-6.4.3 Water 1.0 MeV (negative `a`)
+            BuildupModel::GeometricProgression {
+                a: -0.089,
+                b: 2.103,
+                c: 1.441,
+                d: 0.0378,
+                xk: 14.22,
+            },
         ];
-        let table = MaterialPhysicsTable::generate_for_test(vec![0.1; 4], models.clone(), 4, 1);
+        let table = MaterialPhysicsTable::generate_for_test(vec![0.1; 5], models.clone(), 5, 1);
 
         let test_ots = [0.0f32, 1e-7, 0.01, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 35.0, 50.0, 90.0];
         for (m_idx, model) in models.iter().enumerate() {
@@ -960,12 +936,13 @@ mod tests {
 
     #[test]
     fn test_buildup_cubic_lut_dense_accuracy_and_fallback() {
-        let gp = BuildupModel::GeometricProgression {
-            a: 0.12,
-            b: 2.1,
-            c: 0.53,
-            d: 0.04,
-            xk: 14.4,
+        // Standard ANSI/ANS-6.4.3 Water 1.0 MeV (negative `a`)
+        let gp_water = BuildupModel::GeometricProgression {
+            a: -0.089,
+            b: 2.103,
+            c: 1.441,
+            d: 0.0378,
+            xk: 14.22,
         };
         let taylor = BuildupModel::Taylor {
             a: 2.5,
@@ -978,15 +955,15 @@ mod tests {
             buildup_factors: vec![1.0, 1.8, 5.2, 22.0],
         };
 
-        let models = vec![gp.clone(), taylor.clone(), berger.clone(), tbl.clone()];
+        let models = vec![gp_water.clone(), taylor.clone(), berger.clone(), tbl.clone()];
         let table = MaterialPhysicsTable::generate_for_test(vec![0.1; 4], models.clone(), 4, 1);
 
-        // Smooth analytical models must produce a valid LUT covering their finite f32 domain.
+        // Smooth analytical models must produce a valid LUT covering [0, 40+] mfp.
         for m_idx in 0..3 {
             let lut = table.buildup_luts[m_idx]
                 .as_ref()
                 .expect("expected verified cubic LUT for analytical model");
-            let expected_min_max_ot = if m_idx == 0 { 10.0 } else { 40.0 };
+            let expected_min_max_ot = 40.0;
             assert!(
                 lut.max_valid_ot >= expected_min_max_ot,
                 "model {m_idx}: max_valid_ot={} too small (expected >= {})",

@@ -144,7 +144,6 @@ mod imp {
             unsafe { Self(vbslq_f32(mask.0, if_true.0, if_false.0)) }
         }
 
-        #[cfg(test)]
         #[inline(always)]
         pub fn copysign_from(self, sign_src: Self) -> Self {
             unsafe {
@@ -440,7 +439,6 @@ mod imp {
             }
         }
 
-        #[cfg(test)]
         #[inline(always)]
         pub fn copysign_from(self, sign_src: Self) -> Self {
             unsafe {
@@ -723,7 +721,6 @@ mod imp {
                 if mask.0[3] { if_true.0[3] } else { if_false.0[3] },
             ])
         }
-        #[cfg(test)]
         #[inline(always)]
         pub fn copysign_from(self, sign_src: Self) -> Self {
             Self([
@@ -1001,35 +998,6 @@ pub fn exp_neg_f32x8(ot: F32x8) -> F32x8 {
     F32x8(exp_neg_f32x4(ot.0), exp_neg_f32x4(ot.1))
 }
 
-/// Computes `(exp(-ot), exp(+ot))` simultaneously for `0 <= ot <= 80` without division,
-/// reusing the even/odd polynomial decomposition of `exp(±r)`.
-#[inline(always)]
-pub fn exp_neg_and_pos_f32x4(ot: F32x4) -> (F32x4, F32x4) {
-    let k = ot.mul(F32x4::splat(std::f32::consts::LOG2_E)).round_ties_even();
-    let ln2_hi = F32x4::splat(0.693145751953125);
-    let ln2_lo = F32x4::splat(1.428606765330187e-6);
-    let r = k.mul_add(ln2_hi.neg(), ot);
-    let r = k.mul_add(ln2_lo.neg(), r);
-
-    let r2 = r.mul(r);
-    // even(r^2) = 1 + r^2/2 + r^4/24 + r^6/720
-    let even = F32x4::splat(1.0 / 720.0)
-        .mul_add(r2, F32x4::splat(1.0 / 24.0))
-        .mul_add(r2, F32x4::splat(0.5))
-        .mul_add(r2, F32x4::splat(1.0));
-    // odd(r^2) = 1 + r^2/6 + r^4/120
-    let odd = F32x4::splat(1.0 / 120.0)
-        .mul_add(r2, F32x4::splat(1.0 / 6.0))
-        .mul_add(r2, F32x4::splat(1.0));
-    let r_odd = r.mul(odd);
-
-    let p_pos = even.add(r_odd);
-    let p_neg = even.sub(r_odd);
-    let exp_pos = F32x4::pow2_int(k).mul(p_pos);
-    let exp_neg = F32x4::pow2_int(k.neg()).mul(p_neg);
-    (exp_neg, exp_pos)
-}
-
 /// High-accuracy SIMD `ln(x)` for positive finite normal `x`.
 #[cfg(test)]
 #[inline(always)]
@@ -1147,7 +1115,6 @@ pub fn pow_f32x4(x: F32x4, y: F32x4) -> F32x4 {
 }
 
 /// High-accuracy SIMD `tanh(x)`.
-#[cfg(test)]
 #[inline(always)]
 pub fn tanh_f32x4(x: F32x4) -> F32x4 {
     let ax = x.abs();

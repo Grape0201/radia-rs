@@ -2,6 +2,13 @@
 
 use crate::constants::{E_EPSILON, O_EPSILON, T_EPSILON};
 
+/// `tanh(-2)` used in the standard ANSI/ANS-6.4.3 (Harima) G-P formula.
+pub(crate) const GP_TANH_NEG2_F64: f64 = -0.9640275800758169;
+/// `1 / (1 - tanh(-2))` used in the standard ANSI/ANS-6.4.3 (Harima) G-P formula.
+pub(crate) const GP_INV_DENOM_F64: f64 = 1.0 / (1.0 - GP_TANH_NEG2_F64);
+pub(crate) const GP_TANH_NEG2_F32: f32 = GP_TANH_NEG2_F64 as f32;
+pub(crate) const GP_INV_DENOM_F32: f32 = GP_INV_DENOM_F64 as f32;
+
 /// Error type for buildup factor calculations and data management
 #[derive(thiserror::Error, Debug)]
 pub enum BuildupProviderError {
@@ -102,20 +109,19 @@ impl BuildupModel {
             }
             BuildupModel::GeometricProgression { a, b, c, d, xk } => {
                 let x = optical_thickness;
-                // Prevent division by zero when optical thickness x is near 0
+                // At zero optical thickness, B(E, 0) = 1.0.
                 if x <= O_EPSILON {
                     return 1.0;
                 }
 
-                // Calculate K(x) for the G-P formula
-                let k_x = if (*xk - 1.0).abs() < T_EPSILON {
-                    // Approximation when K is close to constant 1
-                    // Generally calculated using parameters at x=1
-                    *c * x.powf(*a) + *d * x.exp() + *b
+                // Standard ANSI/ANS-6.4.3-1991 (Harima) G-P formula for K(x):
+                // K(x) = c * x^a + d * (tanh(x / xk - 2) - tanh(-2)) / (1 - tanh(-2))
+                let tanh_term = if xk.abs() < T_EPSILON {
+                    0.0
                 } else {
-                    // Standard formula for K(X) in G-P method
-                    *c * x.powf(*a) + *d * (((x / *xk).tanh() - 1.0) / (1.0 - *xk)) * x.exp() // Example adjusted standard
+                    ((x / *xk - 2.0).tanh() - GP_TANH_NEG2_F32) * GP_INV_DENOM_F32
                 };
+                let k_x = *c * x.powf(*a) + *d * tanh_term;
 
                 // Actual buildup factor B(x)
                 if (k_x - 1.0).abs() < T_EPSILON {
@@ -371,6 +377,117 @@ mod tests {
             assert!(a > 0.12 && a < 0.2);
         } else {
             panic!("Expected GP model, got {:?}", result);
+        }
+    }
+
+    #[test]
+    fn test_gp_boundary_conditions() {
+        let model = BuildupModel::GeometricProgression {
+            a: -0.089,
+            b: 2.103,
+            c: 1.441,
+            d: 0.0378,
+            xk: 14.22,
+        };
+        assert_eq!(model.calculate(0.0), 1.0);
+        assert_eq!(model.calculate(O_EPSILON), 1.0);
+        // At x = 1 mfp, B(1) = 1 + (b - 1) * (K - 1) / (K - 1) = b
+        assert!((model.calculate(1.0) - 2.103).abs() < 1e-5);
+
+        // K = 1 limit: B(x) = 1 + (b - 1) * x
+        let k_one = BuildupModel::GeometricProgression {
+            a: 0.0,
+            b: 2.5,
+            c: 1.0,
+            d: 0.0,
+            xk: 14.0,
+        };
+        assert!((k_one.calculate(4.0) - (1.0 + 1.5 * 4.0)).abs() < 1e-5);
+
+        // Defensive guard when xk == 0.0: d term is dropped without NaN/Inf
+        let zero_xk = BuildupModel::GeometricProgression {
+            a: 0.0,
+            b: 2.0,
+            c: 1.0,
+            d: 0.5,
+            xk: 0.0,
+        };
+        let v = zero_xk.calculate(3.0);
+        assert!(v.is_finite());
+        assert!((v - (1.0 + 1.0 * 3.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_gp_matches_nureg_cr_5740_table3_1mev() {
+        // NUREG/CR-5740 (ORNL/RSIC-49/R1, 1991) Table 5.1 G-P coefficients and
+        // Table 3 exposure buildup factors at 1.0 MeV.
+        let cases: &[(&str, BuildupModel, f32, &[(f32, f32)])] = &[
+            (
+                "Water 1.0 MeV",
+                BuildupModel::GeometricProgression {
+                    b: 2.103,
+                    c: 1.441,
+                    a: -0.089,
+                    xk: 14.22,
+                    d: 0.0378,
+                },
+                1.55,
+                &[
+                    (1.0, 2.08),
+                    (5.0, 10.1),
+                    (10.0, 26.1),
+                    (20.0, 74.0),
+                    (40.0, 218.0),
+                ],
+            ),
+            (
+                "Iron 1.0 MeV",
+                BuildupModel::GeometricProgression {
+                    b: 1.841,
+                    c: 1.250,
+                    a: -0.048,
+                    xk: 19.49,
+                    d: 0.0140,
+                },
+                1.16,
+                &[
+                    (1.0, 1.85),
+                    (5.0, 6.74),
+                    (10.0, 15.8),
+                    (20.0, 41.3),
+                    (40.0, 114.0),
+                ],
+            ),
+            (
+                "Lead 1.0 MeV",
+                BuildupModel::GeometricProgression {
+                    b: 1.367,
+                    c: 0.811,
+                    a: 0.051,
+                    xk: 13.67,
+                    d: -0.0283,
+                },
+                0.80,
+                &[
+                    (1.0, 1.38),
+                    (5.0, 2.43),
+                    (10.0, 3.51),
+                    (20.0, 5.27),
+                    (40.0, 7.79),
+                ],
+            ),
+        ];
+
+        for &(label, ref model, max_dev_pct, pts) in cases {
+            for &(x, b_ref) in pts {
+                let b_got = model.calculate(x);
+                let rel_pct = ((b_got - b_ref).abs() / b_ref) * 100.0;
+                assert!(
+                    rel_pct <= max_dev_pct + 0.5,
+                    "{label} at {x} mfp: got {b_got:.4}, ref {b_ref}, diff {rel_pct:.2}% > {:.2}%",
+                    max_dev_pct + 0.5
+                );
+            }
         }
     }
 }

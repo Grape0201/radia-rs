@@ -181,6 +181,45 @@ mod imp {
                 (Self(exp_f), Self(vreinterpretq_f32_u32(mant_bits)))
             }
         }
+
+        /// For non-negative finite `x < 2^23`, returns `(floor as [u32; 4], floor as F32x4)`.
+        #[inline(always)]
+        pub(crate) fn floor_u32_and_f32(self) -> ([u32; 4], Self) {
+            unsafe {
+                let u = vcvtq_u32_f32(self.0);
+                let mut arr = [0u32; 4];
+                vst1q_u32(arr.as_mut_ptr(), u);
+                (arr, Self(vcvtq_f32_u32(u)))
+            }
+        }
+
+        /// Transposes four 4-lane vectors (rows -> columns).
+        #[inline(always)]
+        pub(crate) fn transpose4(r0: Self, r1: Self, r2: Self, r3: Self) -> (Self, Self, Self, Self) {
+            unsafe {
+                let t0 = vtrn1q_f32(r0.0, r1.0);
+                let t1 = vtrn2q_f32(r0.0, r1.0);
+                let t2 = vtrn1q_f32(r2.0, r3.0);
+                let t3 = vtrn2q_f32(r2.0, r3.0);
+                let c0 = vreinterpretq_f32_f64(vtrn1q_f64(
+                    vreinterpretq_f64_f32(t0),
+                    vreinterpretq_f64_f32(t2),
+                ));
+                let c2 = vreinterpretq_f32_f64(vtrn2q_f64(
+                    vreinterpretq_f64_f32(t0),
+                    vreinterpretq_f64_f32(t2),
+                ));
+                let c1 = vreinterpretq_f32_f64(vtrn1q_f64(
+                    vreinterpretq_f64_f32(t1),
+                    vreinterpretq_f64_f32(t3),
+                ));
+                let c3 = vreinterpretq_f32_f64(vtrn2q_f64(
+                    vreinterpretq_f64_f32(t1),
+                    vreinterpretq_f64_f32(t3),
+                ));
+                (Self(c0), Self(c1), Self(c2), Self(c3))
+            }
+        }
     }
 
 #[allow(dead_code)]
@@ -424,6 +463,34 @@ mod imp {
                 (Self(exp_f), Self(_mm_castsi128_ps(mant_bits)))
             }
         }
+
+        #[inline(always)]
+        pub(crate) fn floor_u32_and_f32(self) -> ([u32; 4], Self) {
+            unsafe {
+                let i = _mm_cvttps_epi32(self.0);
+                let mut arr = [0i32; 4];
+                _mm_storeu_si128(arr.as_mut_ptr() as *mut __m128i, i);
+                (
+                    [arr[0] as u32, arr[1] as u32, arr[2] as u32, arr[3] as u32],
+                    Self(_mm_cvtepi32_ps(i)),
+                )
+            }
+        }
+
+        #[inline(always)]
+        pub(crate) fn transpose4(r0: Self, r1: Self, r2: Self, r3: Self) -> (Self, Self, Self, Self) {
+            unsafe {
+                let t0 = _mm_unpacklo_ps(r0.0, r1.0);
+                let t1 = _mm_unpackhi_ps(r0.0, r1.0);
+                let t2 = _mm_unpacklo_ps(r2.0, r3.0);
+                let t3 = _mm_unpackhi_ps(r2.0, r3.0);
+                let c0 = _mm_movelh_ps(t0, t2);
+                let c1 = _mm_movehl_ps(t2, t0);
+                let c2 = _mm_movelh_ps(t1, t3);
+                let c3 = _mm_movehl_ps(t3, t1);
+                (Self(c0), Self(c1), Self(c2), Self(c3))
+            }
+        }
     }
 
 #[allow(dead_code)]
@@ -663,6 +730,28 @@ mod imp {
             }
             (Self(e), Self(m))
         }
+        #[inline(always)]
+        pub(crate) fn floor_u32_and_f32(self) -> ([u32; 4], Self) {
+            let arr = [
+                self.0[0] as u32,
+                self.0[1] as u32,
+                self.0[2] as u32,
+                self.0[3] as u32,
+            ];
+            (
+                arr,
+                Self([arr[0] as f32, arr[1] as f32, arr[2] as f32, arr[3] as f32]),
+            )
+        }
+        #[inline(always)]
+        pub(crate) fn transpose4(r0: Self, r1: Self, r2: Self, r3: Self) -> (Self, Self, Self, Self) {
+            (
+                Self([r0.0[0], r1.0[0], r2.0[0], r3.0[0]]),
+                Self([r0.0[1], r1.0[1], r2.0[1], r3.0[1]]),
+                Self([r0.0[2], r1.0[2], r2.0[2], r3.0[2]]),
+                Self([r0.0[3], r1.0[3], r2.0[3], r3.0[3]]),
+            )
+        }
     }
 
 #[allow(dead_code)]
@@ -764,6 +853,35 @@ pub fn exp_f32x4(x: F32x4) -> F32x4 {
     let res = F32x4::pow2_int(k).mul(p);
     let res = F32x4::select(under, F32x4::splat(0.0), res);
     F32x4::select(over, F32x4::splat(f32::INFINITY), res)
+}
+
+/// Computes `(exp(-ot), exp(+ot))` simultaneously for `0 <= ot <= 80` without division,
+/// reusing the even/odd polynomial decomposition of `exp(±r)`.
+#[inline(always)]
+pub fn exp_neg_and_pos_f32x4(ot: F32x4) -> (F32x4, F32x4) {
+    let k = ot.mul(F32x4::splat(std::f32::consts::LOG2_E)).round_ties_even();
+    let ln2_hi = F32x4::splat(0.693145751953125);
+    let ln2_lo = F32x4::splat(1.428606765330187e-6);
+    let r = k.mul_add(ln2_hi.neg(), ot);
+    let r = k.mul_add(ln2_lo.neg(), r);
+
+    let r2 = r.mul(r);
+    // even(r^2) = 1 + r^2/2 + r^4/24 + r^6/720
+    let even = F32x4::splat(1.0 / 720.0)
+        .mul_add(r2, F32x4::splat(1.0 / 24.0))
+        .mul_add(r2, F32x4::splat(0.5))
+        .mul_add(r2, F32x4::splat(1.0));
+    // odd(r^2) = 1 + r^2/6 + r^4/120
+    let odd = F32x4::splat(1.0 / 120.0)
+        .mul_add(r2, F32x4::splat(1.0 / 6.0))
+        .mul_add(r2, F32x4::splat(1.0));
+    let r_odd = r.mul(odd);
+
+    let p_pos = even.add(r_odd);
+    let p_neg = even.sub(r_odd);
+    let exp_pos = F32x4::pow2_int(k).mul(p_pos);
+    let exp_neg = F32x4::pow2_int(k.neg()).mul(p_neg);
+    (exp_neg, exp_pos)
 }
 
 /// High-accuracy SIMD `ln(x)` for positive finite normal `x`.

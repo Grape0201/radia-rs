@@ -1,13 +1,14 @@
 use crate::constants::{EPSILON, T_EPSILON};
 use crate::mass_attenuation::MaterialIndex;
 use crate::primitive::{
-    BATCH_SIZE, CylinderData, Primitive, PrimitiveTag, RPPData, Ray, RayBatch64, SphereData,
+    BATCH_SIZE, CylinderData, Primitive, PrimitiveTag, RPPData, Ray, RayBatch64, RayEventMasks,
+    SphereData,
 };
 
 pub const SEGMENT_MIN: f32 = EPSILON;
 pub const SEGMENT_MAX: f32 = 1.0 - EPSILON;
 
-pub(crate) const CSG_CACHE_LEN: usize = 64;
+pub(crate) const CSG_CACHE_LEN: usize = 256;
 
 /// Flatten `CSGNode` into a list of instructions (Reverse Polish Notation)
 #[derive(PartialEq, Debug, Clone, Copy)]
@@ -284,7 +285,9 @@ pub(crate) enum CsgEvaluator<'a> {
     LutInline { table: [u16; 64] },
     /// Full truth-table lookup for `7 <= n_prims <= 12` (`u16::MAX` means `None`).
     Lut { table: Vec<u16> },
-    /// Compiled cell predicates with direct-mapped mask cache in `KernelScratch`.
+    /// Branchless flat conjunction-only cells (`(care_mask, expected_mask, material_id)`).
+    CompiledConjunction { cells: Vec<(u64, u64, u16)> },
+    /// General compiled cell predicates with direct-mapped mask cache in `KernelScratch`.
     Compiled { cells: Vec<CompiledCell<'a>> },
 }
 
@@ -329,6 +332,35 @@ impl<'a> CsgEvaluator<'a> {
         }
     }
 
+    fn build_compiled_inner(cells: Vec<CompiledCell<'a>>) -> Self {
+        if cells.is_empty() {
+            return Self::Empty;
+        }
+        let all_conj_u16 = cells.iter().all(|c| {
+            matches!(
+                c,
+                CompiledCell::Conjunction { material_id, .. }
+                    if *material_id < EMPTY_CACHE_SENTINEL as usize
+            )
+        });
+        if all_conj_u16 {
+            let flat = cells
+                .into_iter()
+                .map(|c| match c {
+                    CompiledCell::Conjunction {
+                        care_mask,
+                        expected_mask,
+                        material_id,
+                    } => (care_mask, expected_mask, material_id as u16),
+                    CompiledCell::Rpn { .. } => unreachable!(),
+                })
+                .collect();
+            Self::CompiledConjunction { cells: flat }
+        } else {
+            Self::Compiled { cells }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn build_compiled(world: &'a World) -> Self {
         let cells: Vec<CompiledCell<'a>> = world
@@ -336,11 +368,7 @@ impl<'a> CsgEvaluator<'a> {
             .iter()
             .filter_map(try_compile_cell)
             .collect();
-        if cells.is_empty() {
-            Self::Empty
-        } else {
-            Self::Compiled { cells }
-        }
+        Self::build_compiled_inner(cells)
     }
 
     pub(crate) fn build(world: &'a World, num_sources: usize) -> Self {
@@ -369,16 +397,12 @@ impl<'a> CsgEvaluator<'a> {
             .iter()
             .filter_map(try_compile_cell)
             .collect();
-        if cells.is_empty() {
-            Self::Empty
-        } else {
-            Self::Compiled { cells }
-        }
+        Self::build_compiled_inner(cells)
     }
 
     #[inline(always)]
     pub(crate) fn needs_cache(&self) -> bool {
-        matches!(self, Self::Compiled { .. })
+        matches!(self, Self::Compiled { .. } | Self::CompiledConjunction { .. })
     }
 
     #[inline(always)]
@@ -405,10 +429,33 @@ impl<'a> CsgEvaluator<'a> {
                     Some(v as MaterialIndex)
                 }
             }
+            Self::CompiledConjunction { cells } => {
+                let slot_idx = ((mask.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize;
+                let (cached_mask, cached_val) = cache[slot_idx];
+                if cached_val != EMPTY_CACHE_SENTINEL && cached_mask == mask {
+                    return if cached_val == u16::MAX {
+                        None
+                    } else {
+                        Some(cached_val as MaterialIndex)
+                    };
+                }
+
+                let mut packed = u16::MAX;
+                for &(care_mask, expected_mask, material_id) in cells {
+                    if (mask & care_mask) == expected_mask {
+                        packed = material_id;
+                        break;
+                    }
+                }
+                cache[slot_idx] = (mask, packed);
+                if packed == u16::MAX {
+                    None
+                } else {
+                    Some(packed as MaterialIndex)
+                }
+            }
             Self::Compiled { cells } => {
-                // High bit set marks occupied entry (valid primitive IDs are < 64, wait: bit 63 could be primitive 63).
-                // Use `(mask, u16)` with sentinel `u16::MAX - 1` for empty cache slot.
-                let slot_idx = ((mask.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize;
+                let slot_idx = ((mask.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize;
                 let (cached_mask, cached_val) = cache[slot_idx];
                 if cached_val != EMPTY_CACHE_SENTINEL && cached_mask == mask {
                     return if cached_val == u16::MAX {
@@ -510,18 +557,20 @@ impl PrimitiveStorage {
     }
 
     #[inline]
-    pub(crate) fn get_ranges_batched_soa(
+    pub(crate) fn get_ranges_and_masks_soa(
         &self,
         batch: &RayBatch64,
         t_mins: &mut [f32],
         t_maxs: &mut [f32],
+        masks: &mut RayEventMasks,
     ) {
+        masks.clear(batch.len);
         self.spheres
-            .get_ranges_batched_soa(batch, &self.sphere_indices, t_mins, t_maxs);
+            .get_ranges_and_masks_soa(batch, &self.sphere_indices, t_mins, t_maxs, masks);
         self.rpps
-            .get_ranges_batched_soa(batch, &self.rpp_indices, t_mins, t_maxs);
+            .get_ranges_and_masks_soa(batch, &self.rpp_indices, t_mins, t_maxs, masks);
         self.cylinders
-            .get_ranges_batched_soa(batch, &self.cylinder_indices, t_mins, t_maxs);
+            .get_ranges_and_masks_soa(batch, &self.cylinder_indices, t_mins, t_maxs, masks);
     }
 
     #[allow(dead_code)]
@@ -577,7 +626,8 @@ pub struct World {
 }
 
 impl World {
-    /// Sweep-line ray segmentation over SoA intersection ranges `[prim][ray]`.
+    /// Sweep-line ray segmentation over SoA intersection ranges `[prim][ray]` driven by
+    /// SIMD-computed per-ray bitmasks (`init`, `enter`, `exit`) and a stack-allocated event array.
     /// Calls `emit(material_id, segment_length)` in order from source (`t=0`) to detector (`t=1`).
     /// When `SCALE_BY_RAY_LEN` is false, `emit` receives dimensionless `dt` instead of `dt * ray_len`.
     #[inline(always)]
@@ -587,8 +637,9 @@ impl World {
         ray_len: f32,
         t_mins: &[f32],
         t_maxs: &[f32],
+        masks: &RayEventMasks,
         evaluator: &CsgEvaluator<'_>,
-        events: &mut Vec<u64>,
+        events: &mut [u64; 128],
         cache: &mut [(u64, u16); CSG_CACHE_LEN],
         mut emit: impl FnMut(Option<MaterialIndex>, f32),
     ) {
@@ -601,31 +652,73 @@ impl World {
             return;
         }
 
-        let mut init_mask = 0u64;
-        events.clear();
+        let init_mask = masks.init[ray_idx];
+        let mut em = masks.enter[ray_idx];
+        let mut xm = masks.exit[ray_idx];
 
-        for p in 0..n_prims {
-            let idx = p * BATCH_SIZE + ray_idx;
-            let rt0 = t_mins[idx];
-            let rt1 = t_maxs[idx];
-            if rt0 > rt1 || rt1 - rt0 < T_EPSILON || rt1 <= SEGMENT_MIN || rt0 >= SEGMENT_MAX {
-                continue;
-            }
-            if rt0 <= SEGMENT_MIN {
-                init_mask |= 1u64 << p;
-            } else {
-                // Positive finite IEEE-754 f32 bit order equals numerical order.
-                events.push(((rt0.to_bits() as u64) << 8) | (p as u64));
-            }
-            if rt1 < SEGMENT_MAX {
-                events.push(((rt1.to_bits() as u64) << 8) | (p as u64));
-            }
+        let mut n_ev = 0usize;
+
+        while em != 0 {
+            let p = em.trailing_zeros() as usize;
+            em &= em - 1;
+            let rt0 = t_mins[p * BATCH_SIZE + ray_idx];
+            events[n_ev] = ((rt0.to_bits() as u64) << 8) | (p as u64);
+            n_ev += 1;
+        }
+        while xm != 0 {
+            let p = xm.trailing_zeros() as usize;
+            xm &= xm - 1;
+            let rt1 = t_maxs[p * BATCH_SIZE + ray_idx];
+            events[n_ev] = ((rt1.to_bits() as u64) << 8) | (p as u64);
+            n_ev += 1;
         }
 
-        let n_ev = events.len();
-        if n_ev > 1 {
-            if n_ev <= 32 {
-                // Inline insertion sort avoids ipnsort overhead for small event counts.
+        match n_ev {
+            0 | 1 => {}
+            2 => {
+                let a = events[0];
+                let b = events[1];
+                events[0] = a.min(b);
+                events[1] = a.max(b);
+            }
+            3 => {
+                let (mut a, mut b, mut c) = (events[0], events[1], events[2]);
+                let (lo, hi) = (a.min(b), a.max(b));
+                a = lo;
+                b = hi;
+                let (lo, hi) = (b.min(c), b.max(c));
+                b = lo;
+                c = hi;
+                let (lo, hi) = (a.min(b), a.max(b));
+                a = lo;
+                b = hi;
+                events[0] = a;
+                events[1] = b;
+                events[2] = c;
+            }
+            4 => {
+                let (mut a, mut b, mut c, mut d) = (events[0], events[1], events[2], events[3]);
+                let (lo, hi) = (a.min(b), a.max(b));
+                a = lo;
+                b = hi;
+                let (lo, hi) = (c.min(d), c.max(d));
+                c = lo;
+                d = hi;
+                let (lo, hi) = (a.min(c), a.max(c));
+                a = lo;
+                c = hi;
+                let (lo, hi) = (b.min(d), b.max(d));
+                b = lo;
+                d = hi;
+                let (lo, hi) = (b.min(c), b.max(c));
+                b = lo;
+                c = hi;
+                events[0] = a;
+                events[1] = b;
+                events[2] = c;
+                events[3] = d;
+            }
+            5..=32 => {
                 for i in 1..n_ev {
                     let key = events[i];
                     let mut j = i;
@@ -635,8 +728,9 @@ impl World {
                     }
                     events[j] = key;
                 }
-            } else {
-                events.sort_unstable();
+            }
+            _ => {
+                events[..n_ev].sort_unstable();
             }
         }
 
@@ -1018,8 +1112,8 @@ mod tests {
         let mut buf_ts = Vec::new();
         let mut t_mins = vec![f32::INFINITY; n_prims * BATCH_SIZE];
         let mut t_maxs = vec![f32::NEG_INFINITY; n_prims * BATCH_SIZE];
-        let mut events = Vec::new();
         let mut cache = [(0u64, EMPTY_CACHE_SENTINEL); CSG_CACHE_LEN];
+        let mut events = [0u64; 128];
         let mut batch = RayBatch64::new();
 
         for _ in 0..5000 {
@@ -1044,9 +1138,10 @@ mod tests {
                 det,
                 world.primitives.has_rpps(),
             );
+            let mut masks = RayEventMasks::new();
             world
                 .primitives
-                .get_ranges_batched_soa(&batch, &mut t_mins, &mut t_maxs);
+                .get_ranges_and_masks_soa(&batch, &mut t_mins, &mut t_maxs, &mut masks);
 
             for ev in [&lut_eval, &compiled_eval] {
                 let mut got_segs = Vec::new();
@@ -1055,6 +1150,7 @@ mod tests {
                     batch.ray_len[0],
                     &t_mins,
                     &t_maxs,
+                    &masks,
                     ev,
                     &mut events,
                     &mut cache,

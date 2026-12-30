@@ -193,6 +193,18 @@ mod imp {
             }
         }
 
+        /// Loads 4 interleaved 4-float structs (e.g. `PointSource`) directly into 4 SoA vectors.
+        ///
+        /// # Safety
+        /// `ptr` must be valid for reading 16 contiguous `f32` values.
+        #[inline(always)]
+        pub(crate) unsafe fn load_deinterleave_4(ptr: *const f32) -> (Self, Self, Self, Self) {
+            unsafe {
+                let q = vld4q_f32(ptr);
+                (Self(q.0), Self(q.1), Self(q.2), Self(q.3))
+            }
+        }
+
         /// Transposes four 4-lane vectors (rows -> columns).
         #[inline(always)]
         pub(crate) fn transpose4(r0: Self, r1: Self, r2: Self, r3: Self) -> (Self, Self, Self, Self) {
@@ -478,6 +490,17 @@ mod imp {
         }
 
         #[inline(always)]
+        pub(crate) unsafe fn load_deinterleave_4(ptr: *const f32) -> (Self, Self, Self, Self) {
+            unsafe {
+                let r0 = Self(_mm_loadu_ps(ptr));
+                let r1 = Self(_mm_loadu_ps(ptr.add(4)));
+                let r2 = Self(_mm_loadu_ps(ptr.add(8)));
+                let r3 = Self(_mm_loadu_ps(ptr.add(12)));
+                Self::transpose4(r0, r1, r2, r3)
+            }
+        }
+
+        #[inline(always)]
         pub(crate) fn transpose4(r0: Self, r1: Self, r2: Self, r3: Self) -> (Self, Self, Self, Self) {
             unsafe {
                 let t0 = _mm_unpacklo_ps(r0.0, r1.0);
@@ -744,6 +767,17 @@ mod imp {
             )
         }
         #[inline(always)]
+        pub(crate) unsafe fn load_deinterleave_4(ptr: *const f32) -> (Self, Self, Self, Self) {
+            unsafe {
+                let s = std::slice::from_raw_parts(ptr, 16);
+                let r0 = Self([s[0], s[1], s[2], s[3]]);
+                let r1 = Self([s[4], s[5], s[6], s[7]]);
+                let r2 = Self([s[8], s[9], s[10], s[11]]);
+                let r3 = Self([s[12], s[13], s[14], s[15]]);
+                Self::transpose4(r0, r1, r2, r3)
+            }
+        }
+        #[inline(always)]
         pub(crate) fn transpose4(r0: Self, r1: Self, r2: Self, r3: Self) -> (Self, Self, Self, Self) {
             (
                 Self([r0.0[0], r1.0[0], r2.0[0], r3.0[0]]),
@@ -792,7 +826,7 @@ impl Mask4 {
     }
 }
 
-pub use imp::F32x4;
+pub use imp::{F32x4, Mask4};
 
 impl F32x4 {
     /// Horizontal sum of all 4 lanes promoted to `f64` to preserve precision across batches.

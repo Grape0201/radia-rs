@@ -5,7 +5,7 @@ use crate::csg::{CSG_CACHE_LEN, CsgEvaluator, EMPTY_CACHE_SENTINEL, World};
 #[cfg(test)]
 use crate::mass_attenuation::MaterialIndex;
 use crate::physics::MaterialPhysicsTable;
-use crate::primitive::{BATCH_SIZE, RayBatch64};
+use crate::primitive::{BATCH_SIZE, RayBatch64, RayEventMasks};
 use crate::simd_math::{F32x4, exp_f32x4};
 use crate::source::PointSource;
 use crate::stats::{DetectorStats, SegStats};
@@ -17,7 +17,8 @@ pub(crate) struct KernelScratch {
     batch: RayBatch64,
     t_mins: Vec<f32>,
     t_maxs: Vec<f32>,
-    events: Vec<u64>,
+    masks: RayEventMasks,
+    events: [u64; 128],
     /// Per-material accumulated path lengths stored in `[mat_idx * BATCH_SIZE + ray_idx]` layout.
     mat_len: Vec<f32>,
     /// Generation stamp per material to avoid zeroing untouched materials each batch.
@@ -35,7 +36,8 @@ impl KernelScratch {
             batch: RayBatch64::new(),
             t_mins: vec![f32::INFINITY; n_prims * BATCH_SIZE],
             t_maxs: vec![f32::NEG_INFINITY; n_prims * BATCH_SIZE],
-            events: Vec::with_capacity(n_prims * 2),
+            masks: RayEventMasks::new(),
+            events: [0u64; 128],
             mat_len: vec![0.0; num_materials * BATCH_SIZE],
             mat_gen: vec![0; num_materials],
             touched_mats: Vec::with_capacity(num_materials),
@@ -285,10 +287,11 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
             .fill_from_sources(source_batch, detector_position, has_rpps);
 
         if n_prims > 0 {
-            world.primitives.get_ranges_batched_soa(
+            world.primitives.get_ranges_and_masks_soa(
                 &scratch.batch,
                 &mut scratch.t_mins,
                 &mut scratch.t_maxs,
+                &mut scratch.masks,
             );
         }
 
@@ -311,7 +314,7 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
         let mut seen_valid = false;
         let mut first_lm = NONE_MAT;
         let mut first_pm = NONE_MAT;
-        let mut all_valid = true;
+        let all_valid = scratch.batch.all_valid;
 
         {
             let segs: &mut [SegStats] = if COLLECT_STATS {
@@ -321,8 +324,7 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
             };
 
             for i in 0..batch_len {
-                if !scratch.batch.valid[i] {
-                    all_valid = false;
+                if !all_valid && !scratch.batch.valid[i] {
                     continue;
                 }
                 let ray_len = scratch.batch.ray_len[i];
@@ -336,6 +338,7 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
                     ray_len,
                     &scratch.t_mins,
                     &scratch.t_maxs,
+                    &scratch.masks,
                     evaluator,
                     &mut scratch.events,
                     &mut scratch.csg_cache,

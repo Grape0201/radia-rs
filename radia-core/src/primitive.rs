@@ -1,9 +1,139 @@
-use crate::constants::{EPSILON, EPSILON2};
-use crate::simd_math::F32x4;
+use crate::constants::{EPSILON, EPSILON2, T_EPSILON};
+use crate::csg::{SEGMENT_MAX, SEGMENT_MIN};
+use crate::simd_math::{F32x4, Mask4};
 use crate::source::PointSource;
 use glam::Vec3A;
 
 pub const BATCH_SIZE: usize = 64;
+
+/// Per-ray primitive event bitmasks produced directly during SIMD primitive intersection.
+#[repr(C, align(64))]
+#[derive(Clone, Debug)]
+pub(crate) struct RayEventMasks {
+    /// Bit `p` is set iff primitive `p` covers `t = SEGMENT_MIN`.
+    pub init: [u64; BATCH_SIZE],
+    /// Bit `p` is set iff primitive `p` has an entry event `t0 ∈ (SEGMENT_MIN, SEGMENT_MAX)`.
+    pub enter: [u64; BATCH_SIZE],
+    /// Bit `p` is set iff primitive `p` has an exit event `t1 ∈ (SEGMENT_MIN, SEGMENT_MAX)`.
+    pub exit: [u64; BATCH_SIZE],
+}
+
+impl Default for RayEventMasks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RayEventMasks {
+    pub fn new() -> Self {
+        Self {
+            init: [0; BATCH_SIZE],
+            enter: [0; BATCH_SIZE],
+            exit: [0; BATCH_SIZE],
+        }
+    }
+
+    #[inline(always)]
+    pub fn clear(&mut self, len: usize) {
+        self.init[..len].fill(0);
+        self.enter[..len].fill(0);
+        self.exit[..len].fill(0);
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn record_event_masks_4(
+    masks: &mut RayEventMasks,
+    i: usize,
+    prim_bit: u64,
+    hit: Mask4,
+    t0: F32x4,
+    t1: F32x4,
+    t_eps: F32x4,
+    seg_min: F32x4,
+    seg_max: F32x4,
+) {
+    let active = hit
+        .and(t1.sub(t0).cmp_ge(t_eps))
+        .and(t1.cmp_gt(seg_min))
+        .and(t0.cmp_lt(seg_max));
+    let am = active.bitmask();
+    if am == 0 {
+        return;
+    }
+    let im = active.and(t0.cmp_le(seg_min)).bitmask();
+    let em = am & !im;
+    let xm = active.and(t1.cmp_lt(seg_max)).bitmask();
+
+    if im == 0xF {
+        masks.init[i] |= prim_bit;
+        masks.init[i + 1] |= prim_bit;
+        masks.init[i + 2] |= prim_bit;
+        masks.init[i + 3] |= prim_bit;
+    } else if im != 0 {
+        if (im & 1) != 0 {
+            masks.init[i] |= prim_bit;
+        }
+        if (im & 2) != 0 {
+            masks.init[i + 1] |= prim_bit;
+        }
+        if (im & 4) != 0 {
+            masks.init[i + 2] |= prim_bit;
+        }
+        if (im & 8) != 0 {
+            masks.init[i + 3] |= prim_bit;
+        }
+    }
+    if em == 0xF {
+        masks.enter[i] |= prim_bit;
+        masks.enter[i + 1] |= prim_bit;
+        masks.enter[i + 2] |= prim_bit;
+        masks.enter[i + 3] |= prim_bit;
+    } else if em != 0 {
+        if (em & 1) != 0 {
+            masks.enter[i] |= prim_bit;
+        }
+        if (em & 2) != 0 {
+            masks.enter[i + 1] |= prim_bit;
+        }
+        if (em & 4) != 0 {
+            masks.enter[i + 2] |= prim_bit;
+        }
+        if (em & 8) != 0 {
+            masks.enter[i + 3] |= prim_bit;
+        }
+    }
+    if xm == 0xF {
+        masks.exit[i] |= prim_bit;
+        masks.exit[i + 1] |= prim_bit;
+        masks.exit[i + 2] |= prim_bit;
+        masks.exit[i + 3] |= prim_bit;
+    } else if xm != 0 {
+        if (xm & 1) != 0 {
+            masks.exit[i] |= prim_bit;
+        }
+        if (xm & 2) != 0 {
+            masks.exit[i + 1] |= prim_bit;
+        }
+        if (xm & 4) != 0 {
+            masks.exit[i + 2] |= prim_bit;
+        }
+        if (xm & 8) != 0 {
+            masks.exit[i + 3] |= prim_bit;
+        }
+    }
+}
+
+#[inline(always)]
+fn aabb_disjoint(bmin: Vec3A, bmax: Vec3A, pmin: Vec3A, pmax: Vec3A) -> bool {
+    bmax.x < pmin.x - EPSILON
+        || bmin.x > pmax.x + EPSILON
+        || bmax.y < pmin.y - EPSILON
+        || bmin.y > pmax.y + EPSILON
+        || bmax.z < pmin.z - EPSILON
+        || bmin.z > pmax.z + EPSILON
+}
 
 /// Structure-of-Arrays (SoA) batch of up to `BATCH_SIZE` rays for 4-wide SIMD intersection.
 #[repr(C, align(64))]
@@ -24,6 +154,9 @@ pub struct RayBatch64 {
     pub inv_4pi_dist2: [f32; BATCH_SIZE],
     pub intensities: [f32; BATCH_SIZE],
     pub len: usize,
+    pub all_valid: bool,
+    pub bundle_min: Vec3A,
+    pub bundle_max: Vec3A,
     pub valid: [bool; BATCH_SIZE],
 }
 
@@ -51,6 +184,9 @@ impl RayBatch64 {
             inv_4pi_dist2: [0.0; BATCH_SIZE],
             intensities: [0.0; BATCH_SIZE],
             len: 0,
+            all_valid: true,
+            bundle_min: Vec3A::ZERO,
+            bundle_max: Vec3A::ZERO,
             valid: [false; BATCH_SIZE],
         }
     }
@@ -62,6 +198,12 @@ impl RayBatch64 {
         detector: Vec3A,
         compute_inv_dir: bool,
     ) {
+        const {
+            assert!(std::mem::size_of::<PointSource>() == 16);
+            assert!(std::mem::offset_of!(PointSource, position) == 0);
+            assert!(std::mem::offset_of!(PointSource, intensity) == 12);
+        }
+
         let n = sources.len();
         debug_assert!(n <= BATCH_SIZE);
         self.len = n;
@@ -69,12 +211,99 @@ impl RayBatch64 {
         let dx = detector.x;
         let dy = detector.y;
         let dz = detector.z;
-        let inv_4pi = 1.0 / (4.0 * std::f32::consts::PI);
+        let inv_4pi_s = 1.0 / (4.0 * std::f32::consts::PI);
 
-        for (i, src) in sources.iter().enumerate() {
+        let dx4 = F32x4::splat(dx);
+        let dy4 = F32x4::splat(dy);
+        let dz4 = F32x4::splat(dz);
+        let inv_4pi4 = F32x4::splat(inv_4pi_s);
+        let eps2_4 = F32x4::splat(EPSILON2);
+        let one4 = F32x4::splat(1.0);
+        let zero4 = F32x4::splat(0.0);
+
+        let mut min_x = dx4;
+        let mut min_y = dy4;
+        let mut min_z = dz4;
+        let mut max_x = dx4;
+        let mut max_y = dy4;
+        let mut max_z = dz4;
+        let mut all_valid = true;
+
+        let full_quads = n & !3;
+        let src_ptr = sources.as_ptr() as *const f32;
+        for i in (0..full_quads).step_by(4) {
+            let (ox, oy, oz, inten) = unsafe { F32x4::load_deinterleave_4(src_ptr.add(i * 4)) };
+            min_x = min_x.min(ox);
+            min_y = min_y.min(oy);
+            min_z = min_z.min(oz);
+            max_x = max_x.max(ox);
+            max_y = max_y.max(oy);
+            max_z = max_z.max(oz);
+
+            let vx = dx4.sub(ox);
+            let vy = dy4.sub(oy);
+            let vz = dz4.sub(oz);
+            let l2 = vz.mul_add(vz, vy.mul_add(vy, vx.mul(vx)));
+
+            ox.store(&mut self.ox[i..]);
+            oy.store(&mut self.oy[i..]);
+            oz.store(&mut self.oz[i..]);
+            vx.store(&mut self.vx[i..]);
+            vy.store(&mut self.vy[i..]);
+            vz.store(&mut self.vz[i..]);
+            if compute_inv_dir {
+                one4.div(vx).store(&mut self.inv_vx[i..]);
+                one4.div(vy).store(&mut self.inv_vy[i..]);
+                one4.div(vz).store(&mut self.inv_vz[i..]);
+            }
+            l2.store(&mut self.len_sq[i..]);
+            inten.store(&mut self.intensities[i..]);
+
+            let vm = l2.cmp_ge(eps2_4);
+            if vm.all() {
+                let inv_l2 = one4.div(l2);
+                inv_l2.store(&mut self.inv_len_sq[i..]);
+                l2.sqrt().store(&mut self.ray_len[i..]);
+                inten.mul(inv_4pi4).mul(inv_l2).store(&mut self.inv_4pi_dist2[i..]);
+                self.valid[i] = true;
+                self.valid[i + 1] = true;
+                self.valid[i + 2] = true;
+                self.valid[i + 3] = true;
+            } else {
+                all_valid = false;
+                let safe_l2 = F32x4::select(vm, l2, one4);
+                let inv_l2 = F32x4::select(vm, one4.div(safe_l2), zero4);
+                let rlen = F32x4::select(vm, safe_l2.sqrt(), zero4);
+                inv_l2.store(&mut self.inv_len_sq[i..]);
+                rlen.store(&mut self.ray_len[i..]);
+                inten.mul(inv_4pi4).mul(inv_l2).store(&mut self.inv_4pi_dist2[i..]);
+                let bits = vm.bitmask();
+                self.valid[i] = (bits & 1) != 0;
+                self.valid[i + 1] = (bits & 2) != 0;
+                self.valid[i + 2] = (bits & 4) != 0;
+                self.valid[i + 3] = (bits & 8) != 0;
+            }
+        }
+
+        let mut bmin_x = min_x.horizontal_min();
+        let mut bmin_y = min_y.horizontal_min();
+        let mut bmin_z = min_z.horizontal_min();
+        let mut bmax_x = max_x.horizontal_max();
+        let mut bmax_y = max_y.horizontal_max();
+        let mut bmax_z = max_z.horizontal_max();
+
+        for (offset, src) in sources[full_quads..n].iter().enumerate() {
+            let i = full_quads + offset;
             let ox = src.position.x;
             let oy = src.position.y;
             let oz = src.position.z;
+            bmin_x = bmin_x.min(ox);
+            bmin_y = bmin_y.min(oy);
+            bmin_z = bmin_z.min(oz);
+            bmax_x = bmax_x.max(ox);
+            bmax_y = bmax_y.max(oy);
+            bmax_z = bmax_z.max(oz);
+
             let vx = dx - ox;
             let vy = dy - oy;
             let vz = dz - oz;
@@ -98,15 +327,20 @@ impl RayBatch64 {
                 let inv_l2 = 1.0 / l2;
                 self.inv_len_sq[i] = inv_l2;
                 self.ray_len[i] = l2.sqrt();
-                self.inv_4pi_dist2[i] = src.intensity * inv_4pi * inv_l2;
+                self.inv_4pi_dist2[i] = src.intensity * inv_4pi_s * inv_l2;
                 self.valid[i] = true;
             } else {
+                all_valid = false;
                 self.inv_len_sq[i] = 0.0;
                 self.ray_len[i] = 0.0;
                 self.inv_4pi_dist2[i] = 0.0;
                 self.valid[i] = false;
             }
         }
+
+        self.all_valid = all_valid;
+        self.bundle_min = Vec3A::new(bmin_x, bmin_y, bmin_z);
+        self.bundle_max = Vec3A::new(bmax_x, bmax_y, bmax_z);
 
         // Pad tail to multiple of 4 so SIMD loops have no scalar tail.
         let padded = (n + 3) & !3;
@@ -149,12 +383,18 @@ impl RayBatch64 {
 pub struct SphereData {
     pub centers: Vec<Vec3A>,
     pub radius2s: Vec<f32>,
+    aabb_mins: Vec<Vec3A>,
+    aabb_maxs: Vec<Vec3A>,
 }
 
 impl SphereData {
     pub fn push(&mut self, center: Vec3A, radius2: f32) {
+        let r = radius2.max(0.0).sqrt();
+        let ext = Vec3A::splat(r);
         self.centers.push(center);
         self.radius2s.push(radius2);
+        self.aabb_mins.push(center - ext);
+        self.aabb_maxs.push(center + ext);
     }
 
     /// 4-wide SIMD batched sphere intersection writing contiguously in SoA `[prim][ray]` layout.
@@ -165,44 +405,154 @@ impl SphereData {
         t_mins: &mut [f32],
         t_maxs: &mut [f32],
     ) {
+        self.get_ranges_batched_soa_inner(batch, global_indices, t_mins, t_maxs, None);
+    }
+
+    pub(crate) fn get_ranges_and_masks_soa(
+        &self,
+        batch: &RayBatch64,
+        global_indices: &[usize],
+        t_mins: &mut [f32],
+        t_maxs: &mut [f32],
+        masks: &mut RayEventMasks,
+    ) {
+        self.get_ranges_batched_soa_inner(batch, global_indices, t_mins, t_maxs, Some(masks));
+    }
+
+    fn get_ranges_batched_soa_inner(
+        &self,
+        batch: &RayBatch64,
+        global_indices: &[usize],
+        t_mins: &mut [f32],
+        t_maxs: &mut [f32],
+        mut masks: Option<&mut RayEventMasks>,
+    ) {
+        let n_spheres = global_indices.len();
+        if n_spheres == 0 {
+            return;
+        }
         let padded = batch.padded_len();
         let zero = F32x4::splat(0.0);
         let pos_inf = F32x4::splat(f32::INFINITY);
         let neg_inf = F32x4::splat(f32::NEG_INFINITY);
+        let t_eps = F32x4::splat(T_EPSILON);
+        let seg_min = F32x4::splat(SEGMENT_MIN);
+        let seg_max = F32x4::splat(SEGMENT_MAX);
+
+        let mut cached_center: Option<Vec3A> = None;
+        let mut b_cache = [0.0f32; BATCH_SIZE];
+        let mut oc2_cache = [0.0f32; BATCH_SIZE];
 
         for (local_idx, &global_idx) in global_indices.iter().enumerate() {
             let center = self.centers[local_idx];
-            let cx = F32x4::splat(center.x);
-            let cy = F32x4::splat(center.y);
-            let cz = F32x4::splat(center.z);
-            let r2 = F32x4::splat(self.radius2s[local_idx]);
+            let radius2 = self.radius2s[local_idx];
+
+            if let Some(m) = masks.as_deref_mut() {
+                if aabb_disjoint(
+                    batch.bundle_min,
+                    batch.bundle_max,
+                    self.aabb_mins[local_idx],
+                    self.aabb_maxs[local_idx],
+                ) {
+                    continue;
+                }
+                // Full-containment check: farthest corner of bundle AABB strictly inside sphere.
+                let dx_max = (batch.bundle_min.x - center.x)
+                    .abs()
+                    .max((batch.bundle_max.x - center.x).abs());
+                let dy_max = (batch.bundle_min.y - center.y)
+                    .abs()
+                    .max((batch.bundle_max.y - center.y).abs());
+                let dz_max = (batch.bundle_min.z - center.z)
+                    .abs()
+                    .max((batch.bundle_max.z - center.z).abs());
+                let far_d2 = dx_max * dx_max + dy_max * dy_max + dz_max * dz_max;
+                if far_d2 < radius2 * (1.0 - 1e-4) - EPSILON {
+                    let bit = 1u64 << global_idx;
+                    for slot in &mut m.init[..batch.len] {
+                        *slot |= bit;
+                    }
+                    continue;
+                }
+            }
+
             let base = global_idx * BATCH_SIZE;
+            let tmin_out: &mut [f32; BATCH_SIZE] =
+                (&mut t_mins[base..base + BATCH_SIZE]).try_into().unwrap();
+            let tmax_out: &mut [f32; BATCH_SIZE] =
+                (&mut t_maxs[base..base + BATCH_SIZE]).try_into().unwrap();
+            let r2 = F32x4::splat(radius2);
+            let prim_bit = 1u64 << global_idx;
 
-            for i in (0..padded).step_by(4) {
-                let ocx = F32x4::load(&batch.ox[i..]).sub(cx);
-                let ocy = F32x4::load(&batch.oy[i..]).sub(cy);
-                let ocz = F32x4::load(&batch.oz[i..]).sub(cz);
+            if cached_center == Some(center) {
+                for i in (0..padded).step_by(4) {
+                    let a = F32x4::load(&batch.len_sq[i..]);
+                    let inv_a = F32x4::load(&batch.inv_len_sq[i..]);
+                    let b = F32x4::load(&b_cache[i..]);
+                    let c = F32x4::load(&oc2_cache[i..]).sub(r2);
+                    let disc = b.mul_add(b, a.mul(c).neg());
 
-                let vx = F32x4::load(&batch.vx[i..]);
-                let vy = F32x4::load(&batch.vy[i..]);
-                let vz = F32x4::load(&batch.vz[i..]);
+                    let hit = disc.cmp_gt(zero);
+                    let sqrt_d = disc.max(zero).sqrt();
+                    let neg_b = b.neg();
+                    let t0 = neg_b.sub(sqrt_d).mul(inv_a);
+                    let t1 = neg_b.add(sqrt_d).mul(inv_a);
 
-                let a = F32x4::load(&batch.len_sq[i..]);
-                let inv_a = F32x4::load(&batch.inv_len_sq[i..]);
+                    if let Some(m) = masks.as_deref_mut() {
+                        record_event_masks_4(m, i, prim_bit, hit, t0, t1, t_eps, seg_min, seg_max);
+                        t0.store(&mut tmin_out[i..]);
+                        t1.store(&mut tmax_out[i..]);
+                    } else {
+                        F32x4::select(hit, t0, pos_inf).store(&mut tmin_out[i..]);
+                        F32x4::select(hit, t1, neg_inf).store(&mut tmax_out[i..]);
+                    }
+                }
+            } else {
+                let save_cache =
+                    local_idx + 1 < n_spheres && self.centers[local_idx + 1] == center;
+                let cx = F32x4::splat(center.x);
+                let cy = F32x4::splat(center.y);
+                let cz = F32x4::splat(center.z);
 
-                let b = ocz.mul_add(vz, ocy.mul_add(vy, ocx.mul(vx)));
-                let oc2 = ocz.mul_add(ocz, ocy.mul_add(ocy, ocx.mul(ocx)));
-                let c = oc2.sub(r2);
-                let disc = b.mul_add(b, a.mul(c).neg());
+                for i in (0..padded).step_by(4) {
+                    let ocx = F32x4::load(&batch.ox[i..]).sub(cx);
+                    let ocy = F32x4::load(&batch.oy[i..]).sub(cy);
+                    let ocz = F32x4::load(&batch.oz[i..]).sub(cz);
 
-                let hit = disc.cmp_gt(zero);
-                let sqrt_d = disc.max(zero).sqrt();
-                let neg_b = b.neg();
-                let t0 = neg_b.sub(sqrt_d).mul(inv_a);
-                let t1 = neg_b.add(sqrt_d).mul(inv_a);
+                    let vx = F32x4::load(&batch.vx[i..]);
+                    let vy = F32x4::load(&batch.vy[i..]);
+                    let vz = F32x4::load(&batch.vz[i..]);
 
-                F32x4::select(hit, t0, pos_inf).store(&mut t_mins[base + i..]);
-                F32x4::select(hit, t1, neg_inf).store(&mut t_maxs[base + i..]);
+                    let a = F32x4::load(&batch.len_sq[i..]);
+                    let inv_a = F32x4::load(&batch.inv_len_sq[i..]);
+
+                    let b = ocz.mul_add(vz, ocy.mul_add(vy, ocx.mul(vx)));
+                    let oc2 = ocz.mul_add(ocz, ocy.mul_add(ocy, ocx.mul(ocx)));
+                    if save_cache {
+                        b.store(&mut b_cache[i..]);
+                        oc2.store(&mut oc2_cache[i..]);
+                    }
+                    let c = oc2.sub(r2);
+                    let disc = b.mul_add(b, a.mul(c).neg());
+
+                    let hit = disc.cmp_gt(zero);
+                    let sqrt_d = disc.max(zero).sqrt();
+                    let neg_b = b.neg();
+                    let t0 = neg_b.sub(sqrt_d).mul(inv_a);
+                    let t1 = neg_b.add(sqrt_d).mul(inv_a);
+
+                    if let Some(m) = masks.as_deref_mut() {
+                        record_event_masks_4(m, i, prim_bit, hit, t0, t1, t_eps, seg_min, seg_max);
+                        t0.store(&mut tmin_out[i..]);
+                        t1.store(&mut tmax_out[i..]);
+                    } else {
+                        F32x4::select(hit, t0, pos_inf).store(&mut tmin_out[i..]);
+                        F32x4::select(hit, t1, neg_inf).store(&mut tmax_out[i..]);
+                    }
+                }
+                if save_cache {
+                    cached_center = Some(center);
+                }
             }
         }
     }
@@ -259,14 +609,62 @@ impl RPPData {
         t_mins: &mut [f32],
         t_maxs: &mut [f32],
     ) {
+        self.get_ranges_batched_soa_inner(batch, global_indices, t_mins, t_maxs, None);
+    }
+
+    pub(crate) fn get_ranges_and_masks_soa(
+        &self,
+        batch: &RayBatch64,
+        global_indices: &[usize],
+        t_mins: &mut [f32],
+        t_maxs: &mut [f32],
+        masks: &mut RayEventMasks,
+    ) {
+        self.get_ranges_batched_soa_inner(batch, global_indices, t_mins, t_maxs, Some(masks));
+    }
+
+    fn get_ranges_batched_soa_inner(
+        &self,
+        batch: &RayBatch64,
+        global_indices: &[usize],
+        t_mins: &mut [f32],
+        t_maxs: &mut [f32],
+        mut masks: Option<&mut RayEventMasks>,
+    ) {
+        if global_indices.is_empty() {
+            return;
+        }
         let padded = batch.padded_len();
         let eps = F32x4::splat(EPSILON);
         let pos_inf = F32x4::splat(f32::INFINITY);
         let neg_inf = F32x4::splat(f32::NEG_INFINITY);
+        let t_eps = F32x4::splat(T_EPSILON);
+        let seg_min = F32x4::splat(SEGMENT_MIN);
+        let seg_max = F32x4::splat(SEGMENT_MAX);
 
         for (local_idx, &global_idx) in global_indices.iter().enumerate() {
             let mn = self.mins[local_idx];
             let mx = self.maxs[local_idx];
+
+            if let Some(m) = masks.as_deref_mut() {
+                if aabb_disjoint(batch.bundle_min, batch.bundle_max, mn, mx) {
+                    continue;
+                }
+                if batch.bundle_min.x > mn.x + EPSILON
+                    && batch.bundle_max.x < mx.x - EPSILON
+                    && batch.bundle_min.y > mn.y + EPSILON
+                    && batch.bundle_max.y < mx.y - EPSILON
+                    && batch.bundle_min.z > mn.z + EPSILON
+                    && batch.bundle_max.z < mx.z - EPSILON
+                {
+                    let bit = 1u64 << global_idx;
+                    for slot in &mut m.init[..batch.len] {
+                        *slot |= bit;
+                    }
+                    continue;
+                }
+            }
+
             let minx = F32x4::splat(mn.x);
             let miny = F32x4::splat(mn.y);
             let minz = F32x4::splat(mn.z);
@@ -274,6 +672,11 @@ impl RPPData {
             let maxy = F32x4::splat(mx.y);
             let maxz = F32x4::splat(mx.z);
             let base = global_idx * BATCH_SIZE;
+            let tmin_out: &mut [f32; BATCH_SIZE] =
+                (&mut t_mins[base..base + BATCH_SIZE]).try_into().unwrap();
+            let tmax_out: &mut [f32; BATCH_SIZE] =
+                (&mut t_maxs[base..base + BATCH_SIZE]).try_into().unwrap();
+            let prim_bit = 1u64 << global_idx;
 
             for i in (0..padded).step_by(4) {
                 let ox = F32x4::load(&batch.ox[i..]);
@@ -302,8 +705,14 @@ impl RPPData {
                 let tmax = hix.min(hiy).min(hiz);
                 let hit = tmin.cmp_le(tmax.add(eps));
 
-                F32x4::select(hit, tmin, pos_inf).store(&mut t_mins[base + i..]);
-                F32x4::select(hit, tmax, neg_inf).store(&mut t_maxs[base + i..]);
+                if let Some(m) = masks.as_deref_mut() {
+                    record_event_masks_4(m, i, prim_bit, hit, tmin, tmax, t_eps, seg_min, seg_max);
+                    tmin.store(&mut tmin_out[i..]);
+                    tmax.store(&mut tmax_out[i..]);
+                } else {
+                    F32x4::select(hit, tmin, pos_inf).store(&mut tmin_out[i..]);
+                    F32x4::select(hit, tmax, neg_inf).store(&mut tmax_out[i..]);
+                }
             }
         }
     }
@@ -338,20 +747,59 @@ impl RPPData {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AxisKind {
+    X,
+    Y,
+    Z,
+    General,
+}
+
+impl AxisKind {
+    #[inline]
+    fn classify(axis: Vec3A) -> Self {
+        const THRESH: f32 = 1.0 - 1e-5;
+        if axis.z.abs() >= THRESH {
+            Self::Z
+        } else if axis.x.abs() >= THRESH {
+            Self::X
+        } else if axis.y.abs() >= THRESH {
+            Self::Y
+        } else {
+            Self::General
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CylinderData {
     pub centers: Vec<Vec3A>,
     pub directions: Vec<Vec3A>,
     pub radius2s: Vec<f32>,
     pub half_heights: Vec<f32>,
+    axis_kinds: Vec<AxisKind>,
+    aabb_mins: Vec<Vec3A>,
+    aabb_maxs: Vec<Vec3A>,
 }
 
 impl CylinderData {
     pub fn push(&mut self, center: Vec3A, direction: Vec3A, radius2: f32, half_height: f32) {
+        let r = radius2.max(0.0).sqrt();
+        let ax = direction.x.abs();
+        let ay = direction.y.abs();
+        let az = direction.z.abs();
+        let ext = Vec3A::new(
+            half_height * ax + r * (1.0 - ax * ax).max(0.0).sqrt(),
+            half_height * ay + r * (1.0 - ay * ay).max(0.0).sqrt(),
+            half_height * az + r * (1.0 - az * az).max(0.0).sqrt(),
+        );
         self.centers.push(center);
         self.directions.push(direction);
         self.radius2s.push(radius2);
         self.half_heights.push(half_height);
+        self.axis_kinds.push(AxisKind::classify(direction));
+        self.aabb_mins.push(center - ext);
+        self.aabb_maxs.push(center + ext);
     }
 
     /// Branchless 4-wide SIMD finite cylinder intersection via
@@ -363,6 +811,32 @@ impl CylinderData {
         t_mins: &mut [f32],
         t_maxs: &mut [f32],
     ) {
+        self.get_ranges_batched_soa_inner(batch, global_indices, t_mins, t_maxs, None);
+    }
+
+    pub(crate) fn get_ranges_and_masks_soa(
+        &self,
+        batch: &RayBatch64,
+        global_indices: &[usize],
+        t_mins: &mut [f32],
+        t_maxs: &mut [f32],
+        masks: &mut RayEventMasks,
+    ) {
+        self.get_ranges_batched_soa_inner(batch, global_indices, t_mins, t_maxs, Some(masks));
+    }
+
+    fn get_ranges_batched_soa_inner(
+        &self,
+        batch: &RayBatch64,
+        global_indices: &[usize],
+        t_mins: &mut [f32],
+        t_maxs: &mut [f32],
+        mut masks: Option<&mut RayEventMasks>,
+    ) {
+        let n_cyls = self.centers.len();
+        if n_cyls == 0 {
+            return;
+        }
         let padded = batch.padded_len();
         let zero = F32x4::splat(0.0);
         let one = F32x4::splat(1.0);
@@ -370,17 +844,179 @@ impl CylinderData {
         let eps2 = F32x4::splat(EPSILON2);
         let pos_inf = F32x4::splat(f32::INFINITY);
         let neg_inf = F32x4::splat(f32::NEG_INFINITY);
+        let t_eps = F32x4::splat(T_EPSILON);
+        let seg_min = F32x4::splat(SEGMENT_MIN);
+        let seg_max = F32x4::splat(SEGMENT_MAX);
 
-        for (local_idx, (&center, &axis)) in self.centers.iter().zip(&self.directions).enumerate() {
+        // Cached per-batch axis quantities so coaxial/parallel world-axis cylinders share
+        // expensive SIMD divisions (`1/vw`, `1/(vu^2 + vv^2)`) and coaxial dot products.
+        let mut cached_axis: Option<AxisKind> = None;
+        let mut cached_center: Option<Vec3A> = None;
+        let mut a_uv_cache = [0.0f32; BATCH_SIZE];
+        let mut inv_a_uv_cache = [0.0f32; BATCH_SIZE];
+        let mut inv_vw_cache = [0.0f32; BATCH_SIZE];
+        let mut b_uv_cache = [0.0f32; BATCH_SIZE];
+        let mut wp2_uv_cache = [0.0f32; BATCH_SIZE];
+        let mut ww_cache = [0.0f32; BATCH_SIZE];
+
+        for local_idx in 0..n_cyls {
+            let center = self.centers[local_idx];
+            let axis = self.directions[local_idx];
             let radius2 = self.radius2s[local_idx];
             let half_height = self.half_heights[local_idx];
             let global_idx = global_indices[local_idx];
             let base = global_idx * BATCH_SIZE;
+            let prim_bit = 1u64 << global_idx;
 
             if half_height <= EPSILON {
+                if masks.is_none() {
+                    let tmin_out: &mut [f32; BATCH_SIZE] =
+                        (&mut t_mins[base..base + BATCH_SIZE]).try_into().unwrap();
+                    let tmax_out: &mut [f32; BATCH_SIZE] =
+                        (&mut t_maxs[base..base + BATCH_SIZE]).try_into().unwrap();
+                    for i in (0..padded).step_by(4) {
+                        pos_inf.store(&mut tmin_out[i..]);
+                        neg_inf.store(&mut tmax_out[i..]);
+                    }
+                }
+                continue;
+            }
+
+            if masks.is_some()
+                && aabb_disjoint(
+                    batch.bundle_min,
+                    batch.bundle_max,
+                    self.aabb_mins[local_idx],
+                    self.aabb_maxs[local_idx],
+                )
+            {
+                continue;
+            }
+
+            let tmin_out: &mut [f32; BATCH_SIZE] =
+                (&mut t_mins[base..base + BATCH_SIZE]).try_into().unwrap();
+            let tmax_out: &mut [f32; BATCH_SIZE] =
+                (&mut t_maxs[base..base + BATCH_SIZE]).try_into().unwrap();
+
+            let r2 = F32x4::splat(radius2);
+            let hh = F32x4::splat(half_height);
+            let neg_hh = F32x4::splat(-half_height);
+            let hh_eps = F32x4::splat(half_height + EPSILON);
+
+            let kind = self.axis_kinds[local_idx];
+            if kind != AxisKind::General {
+                let (ou, ov, ow, vu, vv, vw, cu_s, cv_s, cw_s) = match kind {
+                    AxisKind::Z => (
+                        &batch.ox, &batch.oy, &batch.oz, &batch.vx, &batch.vy, &batch.vz,
+                        center.x, center.y, center.z,
+                    ),
+                    AxisKind::X => (
+                        &batch.oy, &batch.oz, &batch.ox, &batch.vy, &batch.vz, &batch.vx,
+                        center.y, center.z, center.x,
+                    ),
+                    AxisKind::Y => (
+                        &batch.oz, &batch.ox, &batch.oy, &batch.vz, &batch.vx, &batch.vy,
+                        center.z, center.x, center.y,
+                    ),
+                    AxisKind::General => unreachable!(),
+                };
+
+                if cached_axis != Some(kind) {
+                    for i in (0..padded).step_by(4) {
+                        let v_u = F32x4::load(&vu[i..]);
+                        let v_v = F32x4::load(&vv[i..]);
+                        let v_w = F32x4::load(&vw[i..]);
+                        let a_uv = v_v.mul_add(v_v, v_u.mul(v_u));
+                        let a_nz = a_uv.cmp_gt(eps2);
+                        let inv_a =
+                            F32x4::select(a_nz, one.div(F32x4::select(a_nz, a_uv, one)), zero);
+                        let vd_nz = v_w.abs().cmp_gt(eps);
+                        let inv_vw =
+                            F32x4::select(vd_nz, one.div(F32x4::select(vd_nz, v_w, one)), zero);
+                        a_uv.store(&mut a_uv_cache[i..]);
+                        inv_a.store(&mut inv_a_uv_cache[i..]);
+                        inv_vw.store(&mut inv_vw_cache[i..]);
+                    }
+                    cached_axis = Some(kind);
+                    cached_center = None;
+                }
+
+                if cached_center != Some(center) {
+                    let cu = F32x4::splat(cu_s);
+                    let cv = F32x4::splat(cv_s);
+                    let cw = F32x4::splat(cw_s);
+                    for i in (0..padded).step_by(4) {
+                        let wu = F32x4::load(&ou[i..]).sub(cu);
+                        let wv = F32x4::load(&ov[i..]).sub(cv);
+                        let ww = F32x4::load(&ow[i..]).sub(cw);
+                        let v_u = F32x4::load(&vu[i..]);
+                        let v_v = F32x4::load(&vv[i..]);
+                        let b_uv = wv.mul_add(v_v, wu.mul(v_u));
+                        let wp2_uv = wv.mul_add(wv, wu.mul(wu));
+                        b_uv.store(&mut b_uv_cache[i..]);
+                        wp2_uv.store(&mut wp2_uv_cache[i..]);
+                        ww.store(&mut ww_cache[i..]);
+                    }
+                    cached_center = Some(center);
+                }
+
                 for i in (0..padded).step_by(4) {
-                    pos_inf.store(&mut t_mins[base + i..]);
-                    neg_inf.store(&mut t_maxs[base + i..]);
+                    let v_w = F32x4::load(&vw[i..]);
+                    let ww = F32x4::load(&ww_cache[i..]);
+                    let inv_vw = F32x4::load(&inv_vw_cache[i..]);
+
+                    let vd_nz = v_w.abs().cmp_gt(eps);
+                    let s0 = neg_hh.sub(ww).mul(inv_vw);
+                    let s1 = hh.sub(ww).mul(inv_vw);
+                    let inside_slab = ww.abs().cmp_le(hh_eps);
+                    let slab_min = F32x4::select(
+                        vd_nz,
+                        s0.min(s1),
+                        F32x4::select(inside_slab, neg_inf, pos_inf),
+                    );
+                    let slab_max = F32x4::select(
+                        vd_nz,
+                        s0.max(s1),
+                        F32x4::select(inside_slab, pos_inf, neg_inf),
+                    );
+
+                    let a = F32x4::load(&a_uv_cache[i..]);
+                    let inv_a = F32x4::load(&inv_a_uv_cache[i..]);
+                    let b = F32x4::load(&b_uv_cache[i..]);
+                    let c = F32x4::load(&wp2_uv_cache[i..]).sub(r2);
+
+                    let a_nz = a.cmp_gt(eps2);
+                    let disc = b.mul_add(b, a.mul(c).neg());
+                    let cyl_hit = disc.cmp_ge(zero);
+                    let sqrt_d = disc.max(zero).sqrt();
+                    let neg_b = b.neg();
+                    let c0 = neg_b.sub(sqrt_d).mul(inv_a);
+                    let c1 = neg_b.add(sqrt_d).mul(inv_a);
+                    let inside_cyl = c.cmp_le(eps);
+
+                    let cyl_min = F32x4::select(
+                        a_nz,
+                        F32x4::select(cyl_hit, c0, pos_inf),
+                        F32x4::select(inside_cyl, neg_inf, pos_inf),
+                    );
+                    let cyl_max = F32x4::select(
+                        a_nz,
+                        F32x4::select(cyl_hit, c1, neg_inf),
+                        F32x4::select(inside_cyl, pos_inf, neg_inf),
+                    );
+
+                    let tmin = cyl_min.max(slab_min);
+                    let tmax = cyl_max.min(slab_max);
+                    let hit = tmin.cmp_le(tmax);
+
+                    if let Some(m) = masks.as_deref_mut() {
+                        record_event_masks_4(m, i, prim_bit, hit, tmin, tmax, t_eps, seg_min, seg_max);
+                        tmin.store(&mut tmin_out[i..]);
+                        tmax.store(&mut tmax_out[i..]);
+                    } else {
+                        F32x4::select(hit, tmin, pos_inf).store(&mut tmin_out[i..]);
+                        F32x4::select(hit, tmax, neg_inf).store(&mut tmax_out[i..]);
+                    }
                 }
                 continue;
             }
@@ -391,10 +1027,6 @@ impl CylinderData {
             let ax = F32x4::splat(axis.x);
             let ay = F32x4::splat(axis.y);
             let az = F32x4::splat(axis.z);
-            let r2 = F32x4::splat(radius2);
-            let hh = F32x4::splat(half_height);
-            let neg_hh = F32x4::splat(-half_height);
-            let hh_eps = F32x4::splat(half_height + EPSILON);
 
             for i in (0..padded).step_by(4) {
                 let wx = F32x4::load(&batch.ox[i..]).sub(cx);
@@ -466,8 +1098,14 @@ impl CylinderData {
                 let tmax = cyl_max.min(slab_max);
                 let hit = tmin.cmp_le(tmax);
 
-                F32x4::select(hit, tmin, pos_inf).store(&mut t_mins[base + i..]);
-                F32x4::select(hit, tmax, neg_inf).store(&mut t_maxs[base + i..]);
+                if let Some(m) = masks.as_deref_mut() {
+                    record_event_masks_4(m, i, prim_bit, hit, tmin, tmax, t_eps, seg_min, seg_max);
+                    tmin.store(&mut tmin_out[i..]);
+                    tmax.store(&mut tmax_out[i..]);
+                } else {
+                    F32x4::select(hit, tmin, pos_inf).store(&mut tmin_out[i..]);
+                    F32x4::select(hit, tmax, neg_inf).store(&mut tmax_out[i..]);
+                }
             }
         }
     }
@@ -765,6 +1403,94 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_coaxial_xyz_cylinders_and_concentric_spheres_and_culling() {
+        let detector = Vec3A::new(40.0, 12.0, -8.0);
+        let mut sources = Vec::new();
+        for i in 0..21 {
+            let a = i as f32 * 0.45;
+            sources.push(PointSource {
+                position: Vec3::new(a.cos() * 3.0, a.sin() * 3.0, (i as f32 - 10.0) * 0.3),
+                intensity: 1.0,
+            });
+        }
+        let rays: Vec<Ray> = sources
+            .iter()
+            .map(|s| Ray {
+                origin: Vec3A::from(s.position),
+                vector: detector - Vec3A::from(s.position),
+            })
+            .collect();
+
+        // 1. Coaxial cylinders along Z, X, Y + disjoint cylinder
+        let mut cyls = CylinderData::default();
+        cyls.push(Vec3A::ZERO, Vec3A::Z, 25.0, 20.0);
+        cyls.push(Vec3A::ZERO, Vec3A::Z, 100.0, 30.0);
+        cyls.push(Vec3A::new(10.0, 0.0, 0.0), Vec3A::X, 64.0, 15.0);
+        cyls.push(Vec3A::new(10.0, 0.0, 0.0), Vec3A::X, 144.0, 25.0);
+        cyls.push(Vec3A::new(5.0, 2.0, -1.0), Vec3A::Y, 36.0, 20.0);
+        cyls.push(Vec3A::new(500.0, 500.0, 500.0), Vec3A::Z, 10.0, 10.0); // disjoint
+
+        let mut old_cyl = vec![(f32::INFINITY, f32::NEG_INFINITY); rays.len() * 6];
+        cyls.get_ranges_batched(&rays, &[0, 1, 2, 3, 4, 5], 6, &mut old_cyl);
+
+        let mut batch = RayBatch64::new();
+        batch.fill_from_sources(&sources, detector, true);
+        let mut t_mins = vec![f32::INFINITY; 6 * BATCH_SIZE];
+        let mut t_maxs = vec![f32::NEG_INFINITY; 6 * BATCH_SIZE];
+        let mut masks = RayEventMasks::new();
+        cyls.get_ranges_and_masks_soa(&batch, &[0, 1, 2, 3, 4, 5], &mut t_mins, &mut t_maxs, &mut masks);
+
+        for i in 0..rays.len() {
+            // Disjoint cylinder (index 5) must have zero bits set.
+            assert_eq!((masks.init[i] | masks.enter[i] | masks.exit[i]) & (1 << 5), 0);
+            for p in 0..5 {
+                let (ot0, ot1) = old_cyl[i * 6 + p];
+                let expected_active = ot0 <= ot1
+                    && ot1 - ot0 >= T_EPSILON
+                    && ot1 > SEGMENT_MIN
+                    && ot0 < SEGMENT_MAX;
+                let got_init = ((masks.init[i] >> p) & 1) != 0;
+                let got_enter = ((masks.enter[i] >> p) & 1) != 0;
+                let got_exit = ((masks.exit[i] >> p) & 1) != 0;
+                assert_eq!(got_init || got_enter, expected_active, "cyl ray {i} p {p}");
+                if got_enter {
+                    assert!((t_mins[p * BATCH_SIZE + i] - ot0).abs() < 1e-4);
+                }
+                if got_exit {
+                    assert!((t_maxs[p * BATCH_SIZE + i] - ot1).abs() < 1e-4);
+                }
+            }
+        }
+
+        // 2. Concentric spheres + full-containment sphere + disjoint sphere + full-containment RPP
+        let mut spheres = SphereData::default();
+        spheres.push(Vec3A::ZERO, 25.0);
+        spheres.push(Vec3A::ZERO, 225.0);
+        spheres.push(Vec3A::ZERO, 10000.0); // fully contains bundle + detector
+        spheres.push(Vec3A::new(-200.0, 0.0, 0.0), 16.0); // disjoint
+
+        let mut rpps = RPPData::default();
+        rpps.push(Vec3A::splat(-200.0), Vec3A::splat(200.0)); // fully contains bundle + detector
+        rpps.push(Vec3A::splat(300.0), Vec3A::splat(400.0)); // disjoint
+
+        let mut t_mins2 = vec![f32::INFINITY; 6 * BATCH_SIZE];
+        let mut t_maxs2 = vec![f32::NEG_INFINITY; 6 * BATCH_SIZE];
+        let mut masks2 = RayEventMasks::new();
+        spheres.get_ranges_and_masks_soa(&batch, &[0, 1, 2, 3], &mut t_mins2, &mut t_maxs2, &mut masks2);
+        rpps.get_ranges_and_masks_soa(&batch, &[4, 5], &mut t_mins2, &mut t_maxs2, &mut masks2);
+
+        for i in 0..rays.len() {
+            // Full-containment sphere (2) and RPP (4) must set init only, no enter/exit
+            assert_ne!(masks2.init[i] & (1 << 2), 0);
+            assert_eq!((masks2.enter[i] | masks2.exit[i]) & (1 << 2), 0);
+            assert_ne!(masks2.init[i] & (1 << 4), 0);
+            assert_eq!((masks2.enter[i] | masks2.exit[i]) & (1 << 4), 0);
+            // Disjoint sphere (3) and RPP (5) must have zero bits
+            assert_eq!((masks2.init[i] | masks2.enter[i] | masks2.exit[i]) & ((1 << 3) | (1 << 5)), 0);
         }
     }
 }

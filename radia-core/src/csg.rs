@@ -579,8 +579,9 @@ pub struct World {
 impl World {
     /// Sweep-line ray segmentation over SoA intersection ranges `[prim][ray]`.
     /// Calls `emit(material_id, segment_length)` in order from source (`t=0`) to detector (`t=1`).
+    /// When `SCALE_BY_RAY_LEN` is false, `emit` receives dimensionless `dt` instead of `dt * ray_len`.
     #[inline(always)]
-    pub(crate) fn trace_ray_fast_soa(
+    pub(crate) fn trace_ray_fast_soa<const SCALE_BY_RAY_LEN: bool>(
         &self,
         ray_idx: usize,
         ray_len: f32,
@@ -596,7 +597,7 @@ impl World {
         }
         let n_prims = self.primitives.len();
         if n_prims == 0 {
-            emit(None, ray_len);
+            emit(None, if SCALE_BY_RAY_LEN { ray_len } else { 1.0 });
             return;
         }
 
@@ -647,7 +648,8 @@ impl World {
             let ev = events[i];
             let ev_t = f32::from_bits((ev >> 8) as u32);
             if ev_t - prev_t >= T_EPSILON {
-                let length = (ev_t - prev_t) * ray_len;
+                let dt = ev_t - prev_t;
+                let length = if SCALE_BY_RAY_LEN { dt * ray_len } else { dt };
                 let mat_id = evaluator.eval_mask(mask, cache);
                 emit(mat_id, length);
                 prev_t = ev_t;
@@ -668,7 +670,8 @@ impl World {
         }
 
         if 1.0 - prev_t >= T_EPSILON {
-            let length = (1.0 - prev_t) * ray_len;
+            let dt = 1.0 - prev_t;
+            let length = if SCALE_BY_RAY_LEN { dt * ray_len } else { dt };
             let mat_id = evaluator.eval_mask(mask, cache);
             emit(mat_id, length);
         }
@@ -1047,7 +1050,7 @@ mod tests {
 
             for ev in [&lut_eval, &compiled_eval] {
                 let mut got_segs = Vec::new();
-                world.trace_ray_fast_soa(
+                world.trace_ray_fast_soa::<true>(
                     0,
                     batch.ray_len[0],
                     &t_mins,

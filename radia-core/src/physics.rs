@@ -4,7 +4,10 @@ use crate::mass_attenuation::{
     GroupIndex, MassAttenuationProvider, MassAttenuationProviderError, MaterialIndex,
     MaterialRegistry,
 };
-use crate::simd_math::{F32x4, exp_f32x4, exp_neg_and_pos_f32x4, pow_f32x4};
+use crate::simd_math::{
+    F32x4, F32x8, exp_f32x4, exp_f32x8, exp_neg_and_pos_f32x4, exp_neg_f32x4, exp_neg_f32x8,
+    pow_f32x4,
+};
 
 use std::collections::HashMap;
 
@@ -539,13 +542,44 @@ impl MaterialPhysicsTable {
         {
             let is_zero = ot.cmp_le(F32x4::splat(O_EPSILON));
             let b = F32x4::select(is_zero, F32x4::splat(lut.b_at_zero), exp_f32x4(ln_b));
-            return (exp_f32x4(ot.neg()), b);
+            return (exp_neg_f32x4(ot), b);
         }
         if let PreparedBuildup::Constant(v) = self.prepared_buildup[idx] {
-            return (exp_f32x4(ot.neg()), F32x4::splat(v));
+            return (exp_neg_f32x4(ot), F32x4::splat(v));
         }
 
         self.eval_att_and_buildup_x4_exact(material_index, group_index, idx, ot)
+    }
+
+    /// Evaluates `(exp(-ot), B(ot))` across 8 lanes in lockstep for high SIMD ILP.
+    #[inline(always)]
+    pub(crate) fn eval_att_and_buildup_x8(
+        &self,
+        material_index: MaterialIndex,
+        group_index: GroupIndex,
+        ot: F32x8,
+    ) -> (F32x8, F32x8) {
+        debug_assert!(material_index < self.num_materials);
+        debug_assert!(group_index < self.num_groups);
+        let idx = material_index * self.num_groups + group_index;
+
+        if let Some(lut) = &self.buildup_luts[idx]
+            && let (Some(ln_b0), Some(ln_b1)) = (lut.eval_ln_x4(ot.0), lut.eval_ln_x4(ot.1))
+        {
+            let o_eps = F32x4::splat(O_EPSILON);
+            let b_zero = F32x4::splat(lut.b_at_zero);
+            let att = exp_neg_f32x8(ot);
+            let eb = exp_f32x8(F32x8(ln_b0, ln_b1));
+            let b0 = F32x4::select(ot.0.cmp_le(o_eps), b_zero, eb.0);
+            let b1 = F32x4::select(ot.1.cmp_le(o_eps), b_zero, eb.1);
+            return (att, F32x8(b0, b1));
+        }
+        if let PreparedBuildup::Constant(v) = self.prepared_buildup[idx] {
+            return (exp_neg_f32x8(ot), F32x8::splat(v));
+        }
+        let (a0, b0) = self.eval_att_and_buildup_x4(material_index, group_index, ot.0);
+        let (a1, b1) = self.eval_att_and_buildup_x4(material_index, group_index, ot.1);
+        (F32x8(a0, a1), F32x8(b0, b1))
     }
 
     #[cold]
@@ -659,7 +693,7 @@ impl MaterialPhysicsTable {
             return exp_f32x4(ln_b.sub(ot));
         }
         if let PreparedBuildup::Constant(v) = self.prepared_buildup[idx] {
-            let exp_neg_ot = exp_f32x4(ot.neg());
+            let exp_neg_ot = exp_neg_f32x4(ot);
             return if v == 1.0 {
                 exp_neg_ot
             } else {
@@ -668,6 +702,34 @@ impl MaterialPhysicsTable {
         }
         let (att, b) = self.eval_att_and_buildup_x4_exact(material_index, group_index, idx, ot);
         att.mul(b)
+    }
+
+    /// Evaluates `exp(-ot) * B(ot)` across 8 lanes in lockstep for high SIMD ILP.
+    #[inline(always)]
+    pub(crate) fn eval_attenuated_buildup_x8(
+        &self,
+        material_index: MaterialIndex,
+        group_index: GroupIndex,
+        ot: F32x8,
+    ) -> F32x8 {
+        let idx = material_index * self.num_groups + group_index;
+        if let Some(lut) = &self.buildup_luts[idx]
+            && let (Some(ln_b0), Some(ln_b1)) = (lut.eval_ln_x4(ot.0), lut.eval_ln_x4(ot.1))
+        {
+            return exp_f32x8(F32x8(ln_b0, ln_b1).sub(ot));
+        }
+        if let PreparedBuildup::Constant(v) = self.prepared_buildup[idx] {
+            let exp_neg_ot = exp_neg_f32x8(ot);
+            return if v == 1.0 {
+                exp_neg_ot
+            } else {
+                exp_neg_ot.mul(F32x8::splat(v))
+            };
+        }
+        F32x8(
+            self.eval_attenuated_buildup_x4(material_index, group_index, ot.0),
+            self.eval_attenuated_buildup_x4(material_index, group_index, ot.1),
+        )
     }
 
     /// Returns the raw linear attenuation coefficient data.

@@ -6,7 +6,7 @@ use crate::csg::{CSG_CACHE_LEN, CsgEvaluator, EMPTY_CACHE_SENTINEL, World};
 use crate::mass_attenuation::MaterialIndex;
 use crate::physics::MaterialPhysicsTable;
 use crate::primitive::{BATCH_SIZE, RayBatch64, RayEventMasks};
-use crate::simd_math::{F32x4, exp_f32x4};
+use crate::simd_math::{F32x4, F32x8, exp_neg_f32x4, exp_neg_f32x8};
 use crate::source::PointSource;
 use crate::stats::{DetectorStats, SegStats};
 
@@ -139,7 +139,7 @@ fn select_buildup_from_last_two(
 }
 
 /// Computes per-ray optical thickness for energy group `ig` into a stack-resident
-/// `[f32; BATCH_SIZE]` buffer using contiguous SIMD FMA over touched materials.
+/// `[f32; BATCH_SIZE]` buffer using contiguous 8-wide SIMD FMA over touched materials.
 #[inline(always)]
 fn fill_ot_group(
     touched_mats: &[usize],
@@ -147,42 +147,42 @@ fn fill_ot_group(
     mu_data: &[f32],
     num_groups: usize,
     ig: usize,
-    padded: usize,
+    padded8: usize,
     ot_out: &mut [f32; BATCH_SIZE],
 ) {
     match touched_mats {
         [] => {
-            ot_out[..padded].fill(0.0);
+            ot_out[..padded8].fill(0.0);
         }
         [m0] => {
-            let mu0 = F32x4::splat(mu_data[*m0 * num_groups + ig]);
+            let mu0 = F32x8::splat(mu_data[*m0 * num_groups + ig]);
             let s0: &[f32; BATCH_SIZE] = (&mat_len[*m0 * BATCH_SIZE..(*m0 + 1) * BATCH_SIZE])
                 .try_into()
                 .unwrap();
-            for i in (0..padded).step_by(4) {
-                F32x4::load(&s0[i..]).mul(mu0).store(&mut ot_out[i..]);
+            for i in (0..padded8).step_by(8) {
+                F32x8::load(&s0[i..]).mul(mu0).store(&mut ot_out[i..]);
             }
         }
         [m0, m1] => {
-            let mu0 = F32x4::splat(mu_data[*m0 * num_groups + ig]);
-            let mu1 = F32x4::splat(mu_data[*m1 * num_groups + ig]);
+            let mu0 = F32x8::splat(mu_data[*m0 * num_groups + ig]);
+            let mu1 = F32x8::splat(mu_data[*m1 * num_groups + ig]);
             let s0: &[f32; BATCH_SIZE] = (&mat_len[*m0 * BATCH_SIZE..(*m0 + 1) * BATCH_SIZE])
                 .try_into()
                 .unwrap();
             let s1: &[f32; BATCH_SIZE] = (&mat_len[*m1 * BATCH_SIZE..(*m1 + 1) * BATCH_SIZE])
                 .try_into()
                 .unwrap();
-            for i in (0..padded).step_by(4) {
-                let v0 = F32x4::load(&s0[i..]).mul(mu0);
-                F32x4::load(&s1[i..])
+            for i in (0..padded8).step_by(8) {
+                let v0 = F32x8::load(&s0[i..]).mul(mu0);
+                F32x8::load(&s1[i..])
                     .mul_add(mu1, v0)
                     .store(&mut ot_out[i..]);
             }
         }
         [m0, m1, m2] => {
-            let mu0 = F32x4::splat(mu_data[*m0 * num_groups + ig]);
-            let mu1 = F32x4::splat(mu_data[*m1 * num_groups + ig]);
-            let mu2 = F32x4::splat(mu_data[*m2 * num_groups + ig]);
+            let mu0 = F32x8::splat(mu_data[*m0 * num_groups + ig]);
+            let mu1 = F32x8::splat(mu_data[*m1 * num_groups + ig]);
+            let mu2 = F32x8::splat(mu_data[*m2 * num_groups + ig]);
             let s0: &[f32; BATCH_SIZE] = (&mat_len[*m0 * BATCH_SIZE..(*m0 + 1) * BATCH_SIZE])
                 .try_into()
                 .unwrap();
@@ -192,31 +192,31 @@ fn fill_ot_group(
             let s2: &[f32; BATCH_SIZE] = (&mat_len[*m2 * BATCH_SIZE..(*m2 + 1) * BATCH_SIZE])
                 .try_into()
                 .unwrap();
-            for i in (0..padded).step_by(4) {
-                let v0 = F32x4::load(&s0[i..]).mul(mu0);
-                let v1 = F32x4::load(&s1[i..]).mul_add(mu1, v0);
-                F32x4::load(&s2[i..])
+            for i in (0..padded8).step_by(8) {
+                let v0 = F32x8::load(&s0[i..]).mul(mu0);
+                let v1 = F32x8::load(&s1[i..]).mul_add(mu1, v0);
+                F32x8::load(&s2[i..])
                     .mul_add(mu2, v1)
                     .store(&mut ot_out[i..]);
             }
         }
         _ => {
             let m0 = touched_mats[0];
-            let mu0 = F32x4::splat(mu_data[m0 * num_groups + ig]);
+            let mu0 = F32x8::splat(mu_data[m0 * num_groups + ig]);
             let s0: &[f32; BATCH_SIZE] = (&mat_len[m0 * BATCH_SIZE..(m0 + 1) * BATCH_SIZE])
                 .try_into()
                 .unwrap();
-            for i in (0..padded).step_by(4) {
-                F32x4::load(&s0[i..]).mul(mu0).store(&mut ot_out[i..]);
+            for i in (0..padded8).step_by(8) {
+                F32x8::load(&s0[i..]).mul(mu0).store(&mut ot_out[i..]);
             }
             for &m in &touched_mats[1..] {
-                let mu = F32x4::splat(mu_data[m * num_groups + ig]);
+                let mu = F32x8::splat(mu_data[m * num_groups + ig]);
                 let sm: &[f32; BATCH_SIZE] = (&mat_len[m * BATCH_SIZE..(m + 1) * BATCH_SIZE])
                     .try_into()
                     .unwrap();
-                for i in (0..padded).step_by(4) {
-                    let cur = F32x4::load(&ot_out[i..]);
-                    F32x4::load(&sm[i..])
+                for i in (0..padded8).step_by(8) {
+                    let cur = F32x8::load(&ot_out[i..]);
+                    F32x8::load(&sm[i..])
                         .mul_add(mu, cur)
                         .store(&mut ot_out[i..]);
                 }
@@ -295,7 +295,7 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
             );
         }
 
-        let padded = (batch_len + 3) & !3;
+        let padded8 = scratch.batch.padded_len_8();
 
         // Advance generation counter so only touched materials get zeroed.
         scratch.cur_gen = scratch.cur_gen.wrapping_add(1);
@@ -394,9 +394,9 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
                     [m_idx * BATCH_SIZE..(m_idx + 1) * BATCH_SIZE])
                     .try_into()
                     .unwrap();
-                for i in (0..padded).step_by(4) {
-                    F32x4::load(&ml[i..])
-                        .mul(F32x4::load(&ray_len[i..]))
+                for i in (0..padded8).step_by(8) {
+                    F32x8::load(&ml[i..])
+                        .mul(F32x8::load(&ray_len[i..]))
                         .store(&mut ml[i..]);
                 }
             }
@@ -406,6 +406,9 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
             let mut source_doses = [0.0f32; BATCH_SIZE];
 
             if no_buildup {
+                #[cfg(target_arch = "x86_64")]
+                let use_avx2 = crate::simd_math::avx2::is_available();
+
                 for (ig, &pf) in prefactors.iter().enumerate() {
                     fill_ot_group(
                         &scratch.touched_mats,
@@ -413,15 +416,27 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
                         mu_data,
                         num_groups,
                         ig,
-                        padded,
+                        padded8,
                         &mut ot_group,
                     );
-                    let pref = F32x4::splat(pf);
-                    for i in (0..padded).step_by(4) {
-                        let ot4 = F32x4::load(&ot_group[i..]);
-                        let att4 = exp_f32x4(ot4.neg());
-                        let cur = F32x4::load(&source_doses[i..]);
-                        pref.mul_add(att4, cur).store(&mut source_doses[i..]);
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        unsafe {
+                            crate::simd_math::avx2::accum_exp_neg_batch(
+                                &ot_group,
+                                padded8,
+                                pf,
+                                &mut source_doses,
+                            );
+                        }
+                        continue;
+                    }
+                    let pref = F32x8::splat(pf);
+                    for i in (0..padded8).step_by(8) {
+                        let ot8 = F32x8::load(&ot_group[i..]);
+                        let att8 = exp_neg_f32x8(ot8);
+                        let cur = F32x8::load(&source_doses[i..]);
+                        pref.mul_add(att8, cur).store(&mut source_doses[i..]);
                     }
                 }
             } else if uniform_pair && all_valid && seen_valid {
@@ -432,48 +447,69 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
                         mu_data,
                         num_groups,
                         ig,
-                        padded,
+                        padded8,
                         &mut ot_group,
                     );
-                    let pref = F32x4::splat(pf);
+                    let pref8 = F32x8::splat(pf);
 
                     if first_lm == NONE_MAT {
-                        for i in (0..padded).step_by(4) {
-                            let ot4 = F32x4::load(&ot_group[i..]);
-                            let val4 = exp_f32x4(ot4.neg());
-                            let cur = F32x4::load(&source_doses[i..]);
-                            pref.mul_add(val4, cur).store(&mut source_doses[i..]);
+                        for i in (0..padded8).step_by(8) {
+                            let ot8 = F32x8::load(&ot_group[i..]);
+                            let val8 = exp_neg_f32x8(ot8);
+                            let cur = F32x8::load(&source_doses[i..]);
+                            pref8.mul_add(val8, cur).store(&mut source_doses[i..]);
                         }
                     } else if first_pm == NONE_MAT {
                         let lm = first_lm as usize;
-                        for i in (0..padded).step_by(4) {
-                            let ot4 = F32x4::load(&ot_group[i..]);
-                            let val4 = physics.eval_attenuated_buildup_x4(lm, ig, ot4);
-                            let cur = F32x4::load(&source_doses[i..]);
-                            pref.mul_add(val4, cur).store(&mut source_doses[i..]);
+                        for i in (0..padded8).step_by(8) {
+                            let ot8 = F32x8::load(&ot_group[i..]);
+                            let val8 = physics.eval_attenuated_buildup_x8(lm, ig, ot8);
+                            let cur = F32x8::load(&source_doses[i..]);
+                            pref8.mul_add(val8, cur).store(&mut source_doses[i..]);
                         }
                     } else {
                         let lm = first_lm as usize;
                         let pm = first_pm as usize;
                         let mu_l = F32x4::splat(mu_data[lm * num_groups + ig]);
                         let mu_p = F32x4::splat(mu_data[pm * num_groups + ig]);
-                        for i in (0..padded).step_by(4) {
-                            let l_ot = F32x4::load(&last_lens[i..]).mul(mu_l);
-                            let p_ot = F32x4::load(&prev_lens[i..]).mul(mu_p);
-                            let use_prev = p_ot.cmp_gt(l_ot);
-                            let mask = use_prev.bitmask();
-                            let ot4 = F32x4::load(&ot_group[i..]);
-                            let val4 = if mask == 0 {
-                                physics.eval_attenuated_buildup_x4(lm, ig, ot4)
-                            } else if mask == 0xF {
-                                physics.eval_attenuated_buildup_x4(pm, ig, ot4)
+                        for i in (0..padded8).step_by(8) {
+                            let l0 = F32x4::load(&last_lens[i..]).mul(mu_l);
+                            let p0 = F32x4::load(&prev_lens[i..]).mul(mu_p);
+                            let l1 = F32x4::load(&last_lens[i + 4..]).mul(mu_l);
+                            let p1 = F32x4::load(&prev_lens[i + 4..]).mul(mu_p);
+                            let u0 = p0.cmp_gt(l0);
+                            let u1 = p1.cmp_gt(l1);
+                            let m0 = u0.bitmask();
+                            let m1 = u1.bitmask();
+                            let ot8 = F32x8::load(&ot_group[i..]);
+
+                            let val8 = if m0 == 0 && m1 == 0 {
+                                physics.eval_attenuated_buildup_x8(lm, ig, ot8)
+                            } else if m0 == 0xF && m1 == 0xF {
+                                physics.eval_attenuated_buildup_x8(pm, ig, ot8)
                             } else {
-                                let vl = physics.eval_attenuated_buildup_x4(lm, ig, ot4);
-                                let vp = physics.eval_attenuated_buildup_x4(pm, ig, ot4);
-                                F32x4::select(use_prev, vp, vl)
+                                let v0 = if m0 == 0 {
+                                    physics.eval_attenuated_buildup_x4(lm, ig, ot8.0)
+                                } else if m0 == 0xF {
+                                    physics.eval_attenuated_buildup_x4(pm, ig, ot8.0)
+                                } else {
+                                    let vl = physics.eval_attenuated_buildup_x4(lm, ig, ot8.0);
+                                    let vp = physics.eval_attenuated_buildup_x4(pm, ig, ot8.0);
+                                    F32x4::select(u0, vp, vl)
+                                };
+                                let v1 = if m1 == 0 {
+                                    physics.eval_attenuated_buildup_x4(lm, ig, ot8.1)
+                                } else if m1 == 0xF {
+                                    physics.eval_attenuated_buildup_x4(pm, ig, ot8.1)
+                                } else {
+                                    let vl = physics.eval_attenuated_buildup_x4(lm, ig, ot8.1);
+                                    let vp = physics.eval_attenuated_buildup_x4(pm, ig, ot8.1);
+                                    F32x4::select(u1, vp, vl)
+                                };
+                                F32x8(v0, v1)
                             };
-                            let cur = F32x4::load(&source_doses[i..]);
-                            pref.mul_add(val4, cur).store(&mut source_doses[i..]);
+                            let cur = F32x8::load(&source_doses[i..]);
+                            pref8.mul_add(val8, cur).store(&mut source_doses[i..]);
                         }
                     }
                 }
@@ -486,7 +522,7 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
                         mu_data,
                         num_groups,
                         ig,
-                        padded,
+                        padded8,
                         &mut ot_group,
                     );
                     let pref = F32x4::splat(pf);
@@ -513,7 +549,7 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
                             let val4 = if bmat[i] != NONE_MAT {
                                 physics.eval_attenuated_buildup_x4(bmat[i] as usize, ig, ot4)
                             } else {
-                                exp_f32x4(ot4.neg())
+                                exp_neg_f32x4(ot4)
                             };
                             let cur = F32x4::load(&source_doses[i..]);
                             pref.mul_add(val4, cur).store(&mut source_doses[i..]);
@@ -533,17 +569,14 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
                 }
             }
 
-            if all_valid {
-                for i in 0..batch_len {
-                    total_dose += (scratch.batch.inv_4pi_dist2[i] * source_doses[i]) as f64;
-                }
-            } else {
-                for i in 0..batch_len {
-                    if scratch.batch.valid[i] {
-                        total_dose += (scratch.batch.inv_4pi_dist2[i] * source_doses[i]) as f64;
-                    }
-                }
+            // Note: invalid/padded lanes have `inv_4pi_dist2[i] == 0.0`, so SIMD summation is exact!
+            let mut batch_dose8 = F32x8::splat(0.0);
+            for i in (0..padded8).step_by(8) {
+                let geo8 = F32x8::load(&scratch.batch.inv_4pi_dist2[i..]);
+                let sd8 = F32x8::load(&source_doses[i..]);
+                batch_dose8 = geo8.mul_add(sd8, batch_dose8);
             }
+            total_dose += batch_dose8.horizontal_sum_f64();
         } else {
             let st = stats.as_deref_mut().unwrap();
             let geo_slice = &scratch.batch.inv_4pi_dist2;
@@ -558,7 +591,7 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
                         mu_data,
                         num_groups,
                         ig,
-                        padded,
+                        padded8,
                         &mut ot_group,
                     );
 
@@ -597,26 +630,44 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
                         }
                     }
 
-                    let mut ga_sum4 = F32x4::splat(0.0);
-                    let mut ga_min4 = F32x4::splat(f32::INFINITY);
-                    let mut ga_max4 = F32x4::splat(f32::NEG_INFINITY);
-                    let mut s_ga_sum = 0.0f64;
-                    let mut s_ga_min = f32::INFINITY;
-                    let mut s_ga_max = f32::NEG_INFINITY;
-                    let mut valid_count = 0usize;
-
                     if full_valid {
-                        for i in (0..BATCH_SIZE).step_by(4) {
-                            let ot4 = F32x4::load(&ot_group[i..]);
-                            let att4 = exp_f32x4(ot4.neg());
-                            let geo4 = F32x4::load(&geo_slice[i..]);
-                            let ga4 = att4.mul(geo4);
-                            ga_sum4 = ga_sum4.add(ga4);
-                            ga_min4 = ga_min4.min(ga4);
-                            ga_max4 = ga_max4.max(ga4);
+                        let mut ga_sum8 = F32x8::splat(0.0);
+                        let mut ga_min8 = F32x8::splat(f32::INFINITY);
+                        let mut ga_max8 = F32x8::splat(f32::NEG_INFINITY);
+                        for i in (0..BATCH_SIZE).step_by(8) {
+                            let ot8 = F32x8::load(&ot_group[i..]);
+                            let att8 = exp_neg_f32x8(ot8);
+                            let geo8 = F32x8::load(&geo_slice[i..]);
+                            let ga8 = att8.mul(geo8);
+                            ga_sum8 = ga_sum8.add(ga8);
+                            ga_min8 = ga_min8.min(ga8);
+                            ga_max8 = ga_max8.max(ga8);
                         }
-                        valid_count = BATCH_SIZE;
+                        let batch_ga_sum = ga_sum8.horizontal_sum_f64();
+                        let batch_ga_min = ga_min8.horizontal_min();
+                        let batch_ga_max = ga_max8.horizontal_max();
+
+                        let g = &mut st.groups[ig];
+                        g.count += BATCH_SIZE;
+                        g.geo_att_sum += batch_ga_sum;
+                        g.geo_att_min = g.geo_att_min.min(batch_ga_min);
+                        g.geo_att_max = g.geo_att_max.max(batch_ga_max);
+                        g.buildup_sum += BATCH_SIZE as f64;
+                        g.buildup_min = g.buildup_min.min(1.0);
+                        g.buildup_max = g.buildup_max.max(1.0);
+                        g.geo_tot_sum += batch_ga_sum;
+                        g.geo_tot_min = g.geo_tot_min.min(batch_ga_min);
+                        g.geo_tot_max = g.geo_tot_max.max(batch_ga_max);
+                        total_dose += (pf as f64) * batch_ga_sum;
                     } else {
+                        let mut ga_sum4 = F32x4::splat(0.0);
+                        let mut ga_min4 = F32x4::splat(f32::INFINITY);
+                        let mut ga_max4 = F32x4::splat(f32::NEG_INFINITY);
+                        let mut s_ga_sum = 0.0f64;
+                        let mut s_ga_min = f32::INFINITY;
+                        let mut s_ga_max = f32::NEG_INFINITY;
+                        let mut valid_count = 0usize;
+
                         for i in (0..batch_len).step_by(4) {
                             if i + 4 <= batch_len
                                 && (all_valid
@@ -626,7 +677,7 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
                                         && valid_slice[i + 3]))
                             {
                                 let ot4 = F32x4::load(&ot_group[i..]);
-                                let att4 = exp_f32x4(ot4.neg());
+                                let att4 = exp_neg_f32x4(ot4);
                                 let geo4 = F32x4::load(&geo_slice[i..]);
                                 let ga4 = att4.mul(geo4);
                                 ga_sum4 = ga_sum4.add(ga4);
@@ -647,26 +698,26 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
                                 }
                             }
                         }
-                    }
 
-                    if valid_count > 0 {
-                        let batch_ga_sum = ga_sum4.horizontal_sum_f64() + s_ga_sum;
-                        let batch_ga_min = ga_min4.horizontal_min().min(s_ga_min);
-                        let batch_ga_max = ga_max4.horizontal_max().max(s_ga_max);
+                        if valid_count > 0 {
+                            let batch_ga_sum = ga_sum4.horizontal_sum_f64() + s_ga_sum;
+                            let batch_ga_min = ga_min4.horizontal_min().min(s_ga_min);
+                            let batch_ga_max = ga_max4.horizontal_max().max(s_ga_max);
 
-                        let g = &mut st.groups[ig];
-                        g.count += valid_count;
-                        g.geo_att_sum += batch_ga_sum;
-                        g.geo_att_min = g.geo_att_min.min(batch_ga_min);
-                        g.geo_att_max = g.geo_att_max.max(batch_ga_max);
-                        g.buildup_sum += valid_count as f64;
-                        g.buildup_min = g.buildup_min.min(1.0);
-                        g.buildup_max = g.buildup_max.max(1.0);
-                        g.geo_tot_sum += batch_ga_sum;
-                        g.geo_tot_min = g.geo_tot_min.min(batch_ga_min);
-                        g.geo_tot_max = g.geo_tot_max.max(batch_ga_max);
+                            let g = &mut st.groups[ig];
+                            g.count += valid_count;
+                            g.geo_att_sum += batch_ga_sum;
+                            g.geo_att_min = g.geo_att_min.min(batch_ga_min);
+                            g.geo_att_max = g.geo_att_max.max(batch_ga_max);
+                            g.buildup_sum += valid_count as f64;
+                            g.buildup_min = g.buildup_min.min(1.0);
+                            g.buildup_max = g.buildup_max.max(1.0);
+                            g.geo_tot_sum += batch_ga_sum;
+                            g.geo_tot_min = g.geo_tot_min.min(batch_ga_min);
+                            g.geo_tot_max = g.geo_tot_max.max(batch_ga_max);
 
-                        total_dose += (pf as f64) * batch_ga_sum;
+                            total_dose += (pf as f64) * batch_ga_sum;
+                        }
                     }
                 }
             } else if uniform_pair && full_valid {
@@ -681,51 +732,51 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
                         &mut ot_group,
                     );
 
-                    let mut ga_sum4 = F32x4::splat(0.0);
-                    let mut ga_min4 = F32x4::splat(f32::INFINITY);
-                    let mut ga_max4 = F32x4::splat(f32::NEG_INFINITY);
-                    let mut b_sum4 = F32x4::splat(0.0);
-                    let mut b_min4 = F32x4::splat(f32::INFINITY);
-                    let mut b_max4 = F32x4::splat(f32::NEG_INFINITY);
-                    let mut gt_sum4 = F32x4::splat(0.0);
-                    let mut gt_min4 = F32x4::splat(f32::INFINITY);
-                    let mut gt_max4 = F32x4::splat(f32::NEG_INFINITY);
+                    let mut ga_sum8 = F32x8::splat(0.0);
+                    let mut ga_min8 = F32x8::splat(f32::INFINITY);
+                    let mut ga_max8 = F32x8::splat(f32::NEG_INFINITY);
+                    let mut b_sum8 = F32x8::splat(0.0);
+                    let mut b_min8 = F32x8::splat(f32::INFINITY);
+                    let mut b_max8 = F32x8::splat(f32::NEG_INFINITY);
+                    let mut gt_sum8 = F32x8::splat(0.0);
+                    let mut gt_min8 = F32x8::splat(f32::INFINITY);
+                    let mut gt_max8 = F32x8::splat(f32::NEG_INFINITY);
 
                     if first_lm == NONE_MAT {
-                        let one = F32x4::splat(1.0);
-                        for i in (0..BATCH_SIZE).step_by(4) {
-                            let ot4 = F32x4::load(&ot_group[i..]);
-                            let att4 = exp_f32x4(ot4.neg());
-                            let geo4 = F32x4::load(&geo_slice[i..]);
-                            let ga4 = att4.mul(geo4);
-                            ga_sum4 = ga_sum4.add(ga4);
-                            ga_min4 = ga_min4.min(ga4);
-                            ga_max4 = ga_max4.max(ga4);
-                            b_sum4 = b_sum4.add(one);
-                            b_min4 = b_min4.min(one);
-                            b_max4 = b_max4.max(one);
-                            gt_sum4 = gt_sum4.add(ga4);
-                            gt_min4 = gt_min4.min(ga4);
-                            gt_max4 = gt_max4.max(ga4);
+                        let one = F32x8::splat(1.0);
+                        for i in (0..BATCH_SIZE).step_by(8) {
+                            let ot8 = F32x8::load(&ot_group[i..]);
+                            let att8 = exp_neg_f32x8(ot8);
+                            let geo8 = F32x8::load(&geo_slice[i..]);
+                            let ga8 = att8.mul(geo8);
+                            ga_sum8 = ga_sum8.add(ga8);
+                            ga_min8 = ga_min8.min(ga8);
+                            ga_max8 = ga_max8.max(ga8);
+                            b_sum8 = b_sum8.add(one);
+                            b_min8 = b_min8.min(one);
+                            b_max8 = b_max8.max(one);
+                            gt_sum8 = gt_sum8.add(ga8);
+                            gt_min8 = gt_min8.min(ga8);
+                            gt_max8 = gt_max8.max(ga8);
                         }
                         st.buildup_freq[0] += BATCH_SIZE;
                     } else if first_pm == NONE_MAT {
                         let lm = first_lm as usize;
-                        for i in (0..BATCH_SIZE).step_by(4) {
-                            let ot4 = F32x4::load(&ot_group[i..]);
-                            let (att4, b4) = physics.eval_att_and_buildup_x4(lm, ig, ot4);
-                            let geo4 = F32x4::load(&geo_slice[i..]);
-                            let ga4 = att4.mul(geo4);
-                            let gt4 = ga4.mul(b4);
-                            ga_sum4 = ga_sum4.add(ga4);
-                            ga_min4 = ga_min4.min(ga4);
-                            ga_max4 = ga_max4.max(ga4);
-                            b_sum4 = b_sum4.add(b4);
-                            b_min4 = b_min4.min(b4);
-                            b_max4 = b_max4.max(b4);
-                            gt_sum4 = gt_sum4.add(gt4);
-                            gt_min4 = gt_min4.min(gt4);
-                            gt_max4 = gt_max4.max(gt4);
+                        for i in (0..BATCH_SIZE).step_by(8) {
+                            let ot8 = F32x8::load(&ot_group[i..]);
+                            let (att8, b8) = physics.eval_att_and_buildup_x8(lm, ig, ot8);
+                            let geo8 = F32x8::load(&geo_slice[i..]);
+                            let ga8 = att8.mul(geo8);
+                            let gt8 = ga8.mul(b8);
+                            ga_sum8 = ga_sum8.add(ga8);
+                            ga_min8 = ga_min8.min(ga8);
+                            ga_max8 = ga_max8.max(ga8);
+                            b_sum8 = b_sum8.add(b8);
+                            b_min8 = b_min8.min(b8);
+                            b_max8 = b_max8.max(b8);
+                            gt_sum8 = gt_sum8.add(gt8);
+                            gt_min8 = gt_min8.min(gt8);
+                            gt_max8 = gt_max8.max(gt8);
                         }
                         st.buildup_freq[lm + 1] += BATCH_SIZE;
                     } else {
@@ -735,57 +786,82 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
                         let mu_p = F32x4::splat(mu_data[pm * num_groups + ig]);
                         let mut prev_cnt = 0usize;
 
-                        for i in (0..BATCH_SIZE).step_by(4) {
-                            let l_ot = F32x4::load(&last_lens[i..]).mul(mu_l);
-                            let p_ot = F32x4::load(&prev_lens[i..]).mul(mu_p);
-                            let use_prev = p_ot.cmp_gt(l_ot);
-                            let mask = use_prev.bitmask();
-                            let ot4 = F32x4::load(&ot_group[i..]);
+                        for i in (0..BATCH_SIZE).step_by(8) {
+                            let l0 = F32x4::load(&last_lens[i..]).mul(mu_l);
+                            let p0 = F32x4::load(&prev_lens[i..]).mul(mu_p);
+                            let l1 = F32x4::load(&last_lens[i + 4..]).mul(mu_l);
+                            let p1 = F32x4::load(&prev_lens[i + 4..]).mul(mu_p);
+                            let u0 = p0.cmp_gt(l0);
+                            let u1 = p1.cmp_gt(l1);
+                            let m0 = u0.bitmask();
+                            let m1 = u1.bitmask();
+                            let ot8 = F32x8::load(&ot_group[i..]);
 
-                            let (att4, b4) = if mask == 0 {
-                                physics.eval_att_and_buildup_x4(lm, ig, ot4)
-                            } else if mask == 0xF {
-                                prev_cnt += 4;
-                                physics.eval_att_and_buildup_x4(pm, ig, ot4)
+                            let (att8, b8) = if m0 == 0 && m1 == 0 {
+                                physics.eval_att_and_buildup_x8(lm, ig, ot8)
+                            } else if m0 == 0xF && m1 == 0xF {
+                                prev_cnt += 8;
+                                physics.eval_att_and_buildup_x8(pm, ig, ot8)
                             } else {
-                                prev_cnt += mask.count_ones() as usize;
-                                let (att_l, b_l) = physics.eval_att_and_buildup_x4(lm, ig, ot4);
-                                let (_, b_p) = physics.eval_att_and_buildup_x4(pm, ig, ot4);
-                                (att_l, F32x4::select(use_prev, b_p, b_l))
+                                let (a0, b0) = if m0 == 0 {
+                                    physics.eval_att_and_buildup_x4(lm, ig, ot8.0)
+                                } else if m0 == 0xF {
+                                    prev_cnt += 4;
+                                    physics.eval_att_and_buildup_x4(pm, ig, ot8.0)
+                                } else {
+                                    prev_cnt += m0.count_ones() as usize;
+                                    let (att_l, b_l) =
+                                        physics.eval_att_and_buildup_x4(lm, ig, ot8.0);
+                                    let (_, b_p) = physics.eval_att_and_buildup_x4(pm, ig, ot8.0);
+                                    (att_l, F32x4::select(u0, b_p, b_l))
+                                };
+                                let (a1, b1) = if m1 == 0 {
+                                    physics.eval_att_and_buildup_x4(lm, ig, ot8.1)
+                                } else if m1 == 0xF {
+                                    prev_cnt += 4;
+                                    physics.eval_att_and_buildup_x4(pm, ig, ot8.1)
+                                } else {
+                                    prev_cnt += m1.count_ones() as usize;
+                                    let (att_l, b_l) =
+                                        physics.eval_att_and_buildup_x4(lm, ig, ot8.1);
+                                    let (_, b_p) = physics.eval_att_and_buildup_x4(pm, ig, ot8.1);
+                                    (att_l, F32x4::select(u1, b_p, b_l))
+                                };
+                                (F32x8(a0, a1), F32x8(b0, b1))
                             };
 
-                            let geo4 = F32x4::load(&geo_slice[i..]);
-                            let ga4 = att4.mul(geo4);
-                            let gt4 = ga4.mul(b4);
-                            ga_sum4 = ga_sum4.add(ga4);
-                            ga_min4 = ga_min4.min(ga4);
-                            ga_max4 = ga_max4.max(ga4);
-                            b_sum4 = b_sum4.add(b4);
-                            b_min4 = b_min4.min(b4);
-                            b_max4 = b_max4.max(b4);
-                            gt_sum4 = gt_sum4.add(gt4);
-                            gt_min4 = gt_min4.min(gt4);
-                            gt_max4 = gt_max4.max(gt4);
+                            let geo8 = F32x8::load(&geo_slice[i..]);
+                            let ga8 = att8.mul(geo8);
+                            let gt8 = ga8.mul(b8);
+                            ga_sum8 = ga_sum8.add(ga8);
+                            ga_min8 = ga_min8.min(ga8);
+                            ga_max8 = ga_max8.max(ga8);
+                            b_sum8 = b_sum8.add(b8);
+                            b_min8 = b_min8.min(b8);
+                            b_max8 = b_max8.max(b8);
+                            gt_sum8 = gt_sum8.add(gt8);
+                            gt_min8 = gt_min8.min(gt8);
+                            gt_max8 = gt_max8.max(gt8);
                         }
                         st.buildup_freq[pm + 1] += prev_cnt;
                         st.buildup_freq[lm + 1] += BATCH_SIZE - prev_cnt;
                     }
 
-                    let batch_ga_sum = ga_sum4.horizontal_sum_f64();
-                    let batch_b_sum = b_sum4.horizontal_sum_f64();
-                    let batch_gt_sum = gt_sum4.horizontal_sum_f64();
+                    let batch_ga_sum = ga_sum8.horizontal_sum_f64();
+                    let batch_b_sum = b_sum8.horizontal_sum_f64();
+                    let batch_gt_sum = gt_sum8.horizontal_sum_f64();
 
                     let g = &mut st.groups[ig];
                     g.count += BATCH_SIZE;
                     g.geo_att_sum += batch_ga_sum;
-                    g.geo_att_min = g.geo_att_min.min(ga_min4.horizontal_min());
-                    g.geo_att_max = g.geo_att_max.max(ga_max4.horizontal_max());
+                    g.geo_att_min = g.geo_att_min.min(ga_min8.horizontal_min());
+                    g.geo_att_max = g.geo_att_max.max(ga_max8.horizontal_max());
                     g.buildup_sum += batch_b_sum;
-                    g.buildup_min = g.buildup_min.min(b_min4.horizontal_min());
-                    g.buildup_max = g.buildup_max.max(b_max4.horizontal_max());
+                    g.buildup_min = g.buildup_min.min(b_min8.horizontal_min());
+                    g.buildup_max = g.buildup_max.max(b_max8.horizontal_max());
                     g.geo_tot_sum += batch_gt_sum;
-                    g.geo_tot_min = g.geo_tot_min.min(gt_min4.horizontal_min());
-                    g.geo_tot_max = g.geo_tot_max.max(gt_max4.horizontal_max());
+                    g.geo_tot_min = g.geo_tot_min.min(gt_min8.horizontal_min());
+                    g.geo_tot_max = g.geo_tot_max.max(gt_max8.horizontal_max());
 
                     total_dose += (pf as f64) * batch_gt_sum;
                 }
@@ -798,7 +874,7 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
                         mu_data,
                         num_groups,
                         ig,
-                        padded,
+                        padded8,
                         &mut ot_group,
                     );
 
@@ -850,7 +926,7 @@ fn calculate_dose_rate_inner<const COLLECT_STATS: bool>(
                             let (att4, b4) = if bmat[i] != NONE_MAT {
                                 physics.eval_att_and_buildup_x4(bmat[i] as usize, ig, ot4)
                             } else {
-                                (exp_f32x4(ot4.neg()), F32x4::splat(1.0))
+                                (exp_neg_f32x4(ot4), F32x4::splat(1.0))
                             };
                             let geo4 = F32x4::load(&geo_slice[i..]);
                             let ga4 = att4.mul(geo4);

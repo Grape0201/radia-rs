@@ -837,7 +837,78 @@ impl F32x4 {
     }
 }
 
-/// High-accuracy SIMD `exp2(x)` with overflow/underflow clamping.
+/// Portable 8-wide SIMD float vector built from two 4-wide vectors to expose 2× ILP
+/// on 128-bit SIMD targets (e.g. Apple Silicon NEON with 4 FP pipes).
+#[derive(Clone, Copy, Debug)]
+pub struct F32x8(pub F32x4, pub F32x4);
+
+impl F32x8 {
+    #[inline(always)]
+    pub fn splat(v: f32) -> Self {
+        let s = F32x4::splat(v);
+        Self(s, s)
+    }
+
+    #[inline(always)]
+    pub fn load(slice: &[f32]) -> Self {
+        debug_assert!(slice.len() >= 8);
+        Self(F32x4::load(slice), F32x4::load(&slice[4..]))
+    }
+
+    #[inline(always)]
+    pub fn store(self, slice: &mut [f32]) {
+        debug_assert!(slice.len() >= 8);
+        self.0.store(slice);
+        self.1.store(&mut slice[4..]);
+    }
+
+    #[inline(always)]
+    pub fn add(self, rhs: Self) -> Self {
+        Self(self.0.add(rhs.0), self.1.add(rhs.1))
+    }
+
+    #[inline(always)]
+    pub fn sub(self, rhs: Self) -> Self {
+        Self(self.0.sub(rhs.0), self.1.sub(rhs.1))
+    }
+
+    #[inline(always)]
+    pub fn mul(self, rhs: Self) -> Self {
+        Self(self.0.mul(rhs.0), self.1.mul(rhs.1))
+    }
+
+    #[inline(always)]
+    pub fn mul_add(self, a: Self, b: Self) -> Self {
+        Self(self.0.mul_add(a.0, b.0), self.1.mul_add(a.1, b.1))
+    }
+
+    #[inline(always)]
+    pub fn min(self, rhs: Self) -> Self {
+        Self(self.0.min(rhs.0), self.1.min(rhs.1))
+    }
+
+    #[inline(always)]
+    pub fn max(self, rhs: Self) -> Self {
+        Self(self.0.max(rhs.0), self.1.max(rhs.1))
+    }
+
+    #[inline(always)]
+    pub fn horizontal_sum_f64(self) -> f64 {
+        self.0.horizontal_sum_f64() + self.1.horizontal_sum_f64()
+    }
+
+    #[inline(always)]
+    pub fn horizontal_min(self) -> f32 {
+        self.0.min(self.1).horizontal_min()
+    }
+
+    #[inline(always)]
+    pub fn horizontal_max(self) -> f32 {
+        self.0.max(self.1).horizontal_max()
+    }
+}
+
+/// High-accuracy SIMD `exp2(x)` using Estrin's scheme with overflow/underflow clamping.
 #[inline(always)]
 pub fn exp2_f32x4(x: F32x4) -> F32x4 {
     let under = x.cmp_lt(F32x4::splat(-126.0));
@@ -846,21 +917,22 @@ pub fn exp2_f32x4(x: F32x4) -> F32x4 {
     let k = xc.round_ties_even();
     let f = xc.sub(k);
 
-    // Degree-6 Taylor polynomial for 2^f on [-0.5, 0.5] (max error ~1.2e-7).
-    let mut p = F32x4::splat(0.00015403530393381608);
-    p = p.mul_add(f, F32x4::splat(0.0013333558146428443));
-    p = p.mul_add(f, F32x4::splat(0.009618129107628477));
-    p = p.mul_add(f, F32x4::splat(0.05550410866482158));
-    p = p.mul_add(f, F32x4::splat(0.2402265069591007));
-    p = p.mul_add(f, F32x4::splat(std::f32::consts::LN_2));
-    p = p.mul_add(f, F32x4::splat(1.0));
+    // Degree-6 Taylor polynomial for 2^f on [-0.5, 0.5] evaluated via Estrin's scheme (3-FMA depth).
+    let f2 = f.mul(f);
+    let f4 = f2.mul(f2);
+    let p01 = F32x4::splat(std::f32::consts::LN_2).mul_add(f, F32x4::splat(1.0));
+    let p23 = F32x4::splat(0.05550410866482158).mul_add(f, F32x4::splat(0.2402265069591007));
+    let p45 = F32x4::splat(0.0013333558146428443).mul_add(f, F32x4::splat(0.009618129107628477));
+    let lo = p23.mul_add(f2, p01);
+    let hi = F32x4::splat(0.00015403530393381608).mul_add(f2, p45);
+    let p = hi.mul_add(f4, lo);
 
     let res = F32x4::pow2_int(k).mul(p);
     let res = F32x4::select(under, F32x4::splat(0.0), res);
     F32x4::select(over, F32x4::splat(f32::INFINITY), res)
 }
 
-/// High-accuracy SIMD `exp(x)` using Cody-Waite range reduction (max error ~1-2 ULP).
+/// High-accuracy SIMD `exp(x)` using Cody-Waite range reduction and Estrin's scheme (~1-2 ULP).
 #[inline(always)]
 pub fn exp_f32x4(x: F32x4) -> F32x4 {
     // exp(-87.3365) == min normal f32; exp(88.7228) == max finite f32.
@@ -875,18 +947,58 @@ pub fn exp_f32x4(x: F32x4) -> F32x4 {
     let r = k.mul_add(ln2_hi.neg(), xc);
     let r = k.mul_add(ln2_lo.neg(), r);
 
-    // Degree-6 Taylor polynomial for exp(r) on [-ln(2)/2, ln(2)/2].
-    let mut p = F32x4::splat(1.0 / 720.0);
-    p = p.mul_add(r, F32x4::splat(1.0 / 120.0));
-    p = p.mul_add(r, F32x4::splat(1.0 / 24.0));
-    p = p.mul_add(r, F32x4::splat(1.0 / 6.0));
-    p = p.mul_add(r, F32x4::splat(0.5));
-    p = p.mul_add(r, F32x4::splat(1.0));
-    p = p.mul_add(r, F32x4::splat(1.0));
+    // Degree-6 Taylor polynomial for exp(r) on [-ln(2)/2, ln(2)/2] via Estrin's scheme.
+    let r2 = r.mul(r);
+    let r4 = r2.mul(r2);
+    let p01 = r.add(F32x4::splat(1.0));
+    let p23 = F32x4::splat(1.0 / 6.0).mul_add(r, F32x4::splat(0.5));
+    let p45 = F32x4::splat(1.0 / 120.0).mul_add(r, F32x4::splat(1.0 / 24.0));
+    let lo = p23.mul_add(r2, p01);
+    let hi = F32x4::splat(1.0 / 720.0).mul_add(r2, p45);
+    let p = hi.mul_add(r4, lo);
 
     let res = F32x4::pow2_int(k).mul(p);
     let res = F32x4::select(under, F32x4::splat(0.0), res);
     F32x4::select(over, F32x4::splat(f32::INFINITY), res)
+}
+
+/// Fast SIMD `exp(-ot)` specialized for non-negative optical thicknesses (`ot >= 0`).
+/// Skips upper overflow check and clamping since `-ot <= 0` can never overflow.
+#[inline(always)]
+pub fn exp_neg_f32x4(ot: F32x4) -> F32x4 {
+    let x = ot.neg();
+    let under = x.cmp_lt(F32x4::splat(-87.33));
+    let xc = x.max(F32x4::splat(-87.33));
+
+    let k = xc.mul(F32x4::splat(std::f32::consts::LOG2_E)).round_ties_even();
+    let ln2_hi = F32x4::splat(0.693145751953125);
+    let ln2_lo = F32x4::splat(1.428606765330187e-6);
+    let r = k.mul_add(ln2_hi.neg(), xc);
+    let r = k.mul_add(ln2_lo.neg(), r);
+
+    let r2 = r.mul(r);
+    let r4 = r2.mul(r2);
+    let p01 = r.add(F32x4::splat(1.0));
+    let p23 = F32x4::splat(1.0 / 6.0).mul_add(r, F32x4::splat(0.5));
+    let p45 = F32x4::splat(1.0 / 120.0).mul_add(r, F32x4::splat(1.0 / 24.0));
+    let lo = p23.mul_add(r2, p01);
+    let hi = F32x4::splat(1.0 / 720.0).mul_add(r2, p45);
+    let p = hi.mul_add(r4, lo);
+
+    let res = F32x4::pow2_int(k).mul(p);
+    F32x4::select(under, F32x4::splat(0.0), res)
+}
+
+/// 8-wide SIMD `exp(x)` executing two independent 4-wide lanes in lockstep for high ILP.
+#[inline(always)]
+pub fn exp_f32x8(x: F32x8) -> F32x8 {
+    F32x8(exp_f32x4(x.0), exp_f32x4(x.1))
+}
+
+/// 8-wide SIMD `exp(-ot)` for non-negative optical thicknesses (`ot >= 0`).
+#[inline(always)]
+pub fn exp_neg_f32x8(ot: F32x8) -> F32x8 {
+    F32x8(exp_neg_f32x4(ot.0), exp_neg_f32x4(ot.1))
 }
 
 /// Computes `(exp(-ot), exp(+ot))` simultaneously for `0 <= ot <= 80` without division,
@@ -943,7 +1055,9 @@ pub fn ln_f32x4(x: F32x4) -> F32x4 {
     e.mul_add(ln2_lo, e.mul_add(ln2_hi, ln_m))
 }
 
-/// High-accuracy SIMD `log2(x)` for positive finite normal `x`.
+/// High-accuracy division-free SIMD `log2(x)` for positive finite normal `x`.
+/// Uses a degree-7 Chebyshev polynomial for `log2(1 + t) / t` on `[sqrt(2)/2 - 1, sqrt(2) - 1]`
+/// evaluated via Estrin's scheme (max error `< 1e-7`, zero division).
 #[inline(always)]
 pub fn log2_f32x4(x: F32x4) -> F32x4 {
     let (mut e, mut m) = x.frexp_pos();
@@ -951,15 +1065,79 @@ pub fn log2_f32x4(x: F32x4) -> F32x4 {
     m = F32x4::select(gt, m.mul(F32x4::splat(0.5)), m);
     e = F32x4::select(gt, e.add(F32x4::splat(1.0)), e);
 
-    let u = m.sub(F32x4::splat(1.0)).div(m.add(F32x4::splat(1.0)));
-    let u2 = u.mul(u);
-    let mut p = F32x4::splat(1.0 / 9.0);
-    p = p.mul_add(u2, F32x4::splat(1.0 / 7.0));
-    p = p.mul_add(u2, F32x4::splat(1.0 / 5.0));
-    p = p.mul_add(u2, F32x4::splat(1.0 / 3.0));
-    p = p.mul_add(u2, F32x4::splat(1.0));
-    let ln_m = u.mul(F32x4::splat(2.0)).mul(p);
-    ln_m.mul_add(F32x4::splat(std::f32::consts::LOG2_E), e)
+    let t = m.sub(F32x4::splat(1.0));
+    let t2 = t.mul(t);
+    let t4 = t2.mul(t2);
+    let p01 = F32x4::splat(-7.2135293136e-01).mul_add(t, F32x4::splat(1.4426949949e+00));
+    let p23 = F32x4::splat(-3.6022518246e-01).mul_add(t, F32x4::splat(4.8091670800e-01));
+    let p45 = F32x4::splat(-2.4927182207e-01).mul_add(t, F32x4::splat(2.8728888237e-01));
+    let p67 = F32x4::splat(-1.4275973436e-01).mul_add(t, F32x4::splat(2.3265257882e-01));
+    let p03 = p23.mul_add(t2, p01);
+    let p47 = p67.mul_add(t2, p45);
+    let p = p47.mul_add(t4, p03);
+    t.mul_add(p, e)
+}
+
+/// Native 256-bit AVX2 + FMA hot-loop kernels on `x86_64`, dispatched at runtime.
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod avx2 {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    pub(crate) fn is_available() -> bool {
+        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn exp_neg_m256(ot: __m256) -> __m256 {
+        let neg_zero = _mm256_set1_ps(-0.0);
+        let x = _mm256_xor_ps(ot, neg_zero);
+        let min_x = _mm256_set1_ps(-87.33);
+        let under = _mm256_cmp_ps::<_CMP_LT_OQ>(x, min_x);
+        let xc = _mm256_max_ps(x, min_x);
+
+        let k = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm256_mul_ps(xc, _mm256_set1_ps(std::f32::consts::LOG2_E)),
+        );
+        let r = _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693145751953125), xc);
+        let r = _mm256_fnmadd_ps(k, _mm256_set1_ps(1.428606765330187e-6), r);
+
+        let r2 = _mm256_mul_ps(r, r);
+        let r4 = _mm256_mul_ps(r2, r2);
+        let p01 = _mm256_add_ps(r, _mm256_set1_ps(1.0));
+        let p23 = _mm256_fmadd_ps(_mm256_set1_ps(1.0 / 6.0), r, _mm256_set1_ps(0.5));
+        let p45 = _mm256_fmadd_ps(_mm256_set1_ps(1.0 / 120.0), r, _mm256_set1_ps(1.0 / 24.0));
+        let lo = _mm256_fmadd_ps(p23, r2, p01);
+        let hi = _mm256_fmadd_ps(_mm256_set1_ps(1.0 / 720.0), r2, p45);
+        let p = _mm256_fmadd_ps(hi, r4, lo);
+
+        let ki = _mm256_cvtps_epi32(k);
+        let bits = _mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23);
+        let pow2k = _mm256_castsi256_ps(bits);
+        let res = _mm256_mul_ps(pow2k, p);
+        _mm256_andnot_ps(under, res)
+    }
+
+    /// Accumulates `source_doses[i] += pf * exp(-ot[i])` for `i in 0..padded8` using AVX2+FMA.
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn accum_exp_neg_batch(
+        ot: &[f32; 64],
+        padded8: usize,
+        pf: f32,
+        source_doses: &mut [f32; 64],
+    ) {
+        let pref = _mm256_set1_ps(pf);
+        let mut i = 0;
+        while i < padded8 {
+            let ot8 = _mm256_loadu_ps(ot.as_ptr().add(i));
+            let att8 = exp_neg_m256(ot8);
+            let cur = _mm256_loadu_ps(source_doses.as_ptr().add(i));
+            let next = _mm256_fmadd_ps(pref, att8, cur);
+            _mm256_storeu_ps(source_doses.as_mut_ptr().add(i), next);
+            i += 8;
+        }
+    }
 }
 
 /// High-accuracy SIMD `pow(x, y)` for positive finite normal `x`.
@@ -1131,5 +1309,40 @@ mod tests {
 
         let neginfs = F32x4::from_array([f32::NEG_INFINITY, -2.0, f32::NEG_INFINITY, -5.0]);
         assert_eq!(neginfs.horizontal_max(), -2.0);
+    }
+
+    #[test]
+    fn test_exp_neg_and_f32x8() {
+        let mut ots = Vec::new();
+        for i in 0..4000 {
+            ots.push(i as f32 * 0.025); // 0..100
+        }
+        for chunk in ots.chunks_exact(8) {
+            let v = F32x8::load(chunk);
+            let got = exp_neg_f32x8(v);
+            let a0 = got.0.to_array();
+            let a1 = got.1.to_array();
+            for k in 0..4 {
+                assert_rel_or_abs(
+                    a0[k],
+                    (-chunk[k]).exp(),
+                    1e-5,
+                    1e-37,
+                    &format!("exp_neg({})", chunk[k]),
+                );
+                assert_rel_or_abs(
+                    a1[k],
+                    (-chunk[k + 4]).exp(),
+                    1e-5,
+                    1e-37,
+                    &format!("exp_neg({})", chunk[k + 4]),
+                );
+            }
+        }
+
+        let v8 = F32x8::load(&[1.0, -3.5, 2.0, 10.25, -0.5, 4.0, -7.0, 3.25]);
+        assert!((v8.horizontal_sum_f64() - 9.5).abs() < 1e-12);
+        assert_eq!(v8.horizontal_min(), -7.0);
+        assert_eq!(v8.horizontal_max(), 10.25);
     }
 }

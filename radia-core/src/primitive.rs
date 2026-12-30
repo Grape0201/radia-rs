@@ -342,8 +342,8 @@ impl RayBatch64 {
         self.bundle_min = Vec3A::new(bmin_x, bmin_y, bmin_z);
         self.bundle_max = Vec3A::new(bmax_x, bmax_y, bmax_z);
 
-        // Pad tail to multiple of 4 so SIMD loops have no scalar tail.
-        let padded = (n + 3) & !3;
+        // Pad tail to multiple of 8 so both 4-wide and 8-wide SIMD loops have no scalar tail.
+        let padded = (n + 7) & !7;
         for i in n..padded {
             self.ox[i] = 0.0;
             self.oy[i] = 0.0;
@@ -368,6 +368,11 @@ impl RayBatch64 {
     #[inline(always)]
     pub fn padded_len(&self) -> usize {
         (self.len + 3) & !3
+    }
+
+    #[inline(always)]
+    pub fn padded_len_8(&self) -> usize {
+        (self.len + 7) & !7
     }
 
     #[inline(always)]

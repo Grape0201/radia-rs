@@ -14,6 +14,25 @@ pub const SEGMENT_MAX: f32 = 1.0 - EPSILON;
 /// Maximum number of enter/exit sweep events per ray (`2 * MAX_PRIMITIVES`).
 pub(crate) const MAX_SWEEP_EVENTS: usize = MAX_PRIMITIVES * 2;
 
+/// Packs a positive finite ray parameter `t ∈ (SEGMENT_MIN, SEGMENT_MAX)` and primitive index
+/// `p < MAX_PRIMITIVES` into a single `u64` such that unsigned integer ordering agrees with
+/// `t`'s floating-point ordering (with `p` as tie-breaker).
+#[inline(always)]
+pub(crate) fn pack_event(t: f32, prim_id: usize) -> u64 {
+    debug_assert!(t.is_finite() && t > 0.0 && prim_id < MAX_PRIMITIVES);
+    ((t.to_bits() as u64) << 8) | (prim_id as u64)
+}
+
+#[inline(always)]
+pub(crate) fn unpack_event_t(ev: u64) -> f32 {
+    f32::from_bits((ev >> 8) as u32)
+}
+
+#[inline(always)]
+pub(crate) fn unpack_event_prim(ev: u64) -> u64 {
+    ev & 0xFF
+}
+
 /// Sorts the first `n_ev` packed sweep events in ascending `u64` order.
 ///
 /// Uses branchless sorting networks for `n_ev <= 4`, insertion sort for `5..=32`,
@@ -121,14 +140,14 @@ impl World {
             let p = em.trailing_zeros() as usize;
             em &= em - 1;
             let rt0 = t_mins[p * BATCH_SIZE + ray_idx];
-            events[n_ev] = ((rt0.to_bits() as u64) << 8) | (p as u64);
+            events[n_ev] = pack_event(rt0, p);
             n_ev += 1;
         }
         while xm != 0 {
             let p = xm.trailing_zeros() as usize;
             xm &= xm - 1;
             let rt1 = t_maxs[p * BATCH_SIZE + ray_idx];
-            events[n_ev] = ((rt1.to_bits() as u64) << 8) | (p as u64);
+            events[n_ev] = pack_event(rt1, p);
             n_ev += 1;
         }
 
@@ -140,7 +159,7 @@ impl World {
 
         while i < n_ev {
             let ev = events[i];
-            let ev_t = f32::from_bits((ev >> 8) as u32);
+            let ev_t = unpack_event_t(ev);
             if ev_t - prev_t >= T_EPSILON {
                 let dt = ev_t - prev_t;
                 let length = if SCALE_BY_RAY_LEN { dt * ray_len } else { dt };
@@ -148,14 +167,14 @@ impl World {
                 emit(mat_id, length);
                 prev_t = ev_t;
             }
-            mask ^= 1u64 << (ev & 0xFF);
+            mask ^= 1u64 << unpack_event_prim(ev);
             i += 1;
 
             while i < n_ev {
                 let next_ev = events[i];
-                let next_t = f32::from_bits((next_ev >> 8) as u32);
+                let next_t = unpack_event_t(next_ev);
                 if next_t - ev_t < T_EPSILON {
-                    mask ^= 1u64 << (next_ev & 0xFF);
+                    mask ^= 1u64 << unpack_event_prim(next_ev);
                     i += 1;
                 } else {
                     break;
@@ -263,6 +282,23 @@ mod tests {
     use crate::primitive::{Primitive, RayBatch64};
     use crate::source::PointSource;
     use glam::{Vec3, Vec3A};
+
+    #[test]
+    fn test_pack_event_roundtrip_and_order_preservation() {
+        let ts = [SEGMENT_MIN + 1e-7, 1e-4, 0.25, 0.5, 0.75, SEGMENT_MAX - 1e-7];
+        for (i, &t1) in ts.iter().enumerate() {
+            for p1 in [0usize, 7, 63] {
+                let ev1 = pack_event(t1, p1);
+                assert_eq!(unpack_event_t(ev1).to_bits(), t1.to_bits());
+                assert_eq!(unpack_event_prim(ev1), p1 as u64);
+                for &t2 in &ts[i + 1..] {
+                    for p2 in [0usize, 63] {
+                        assert!(pack_event(t1, p1) < pack_event(t2, p2));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_sort_events_networks_exhaustive() {

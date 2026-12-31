@@ -183,6 +183,14 @@ impl DetectorResult {
     }
 }
 
+/// Output format for rendering a `SimulationReport`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReportFormat {
+    #[default]
+    Markdown,
+    Json,
+}
+
 /// The root report structure summarizing the entire simulation.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct SimulationReport {
@@ -364,6 +372,19 @@ impl SimulationReport {
         );
         self.results.push(result);
     }
+
+    /// Serializes the full simulation report as pretty-printed JSON.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Renders the report in the requested `ReportFormat`.
+    pub fn render(&self, format: ReportFormat) -> Result<String, serde_json::Error> {
+        match format {
+            ReportFormat::Markdown => Ok(self.to_markdown()),
+            ReportFormat::Json => self.to_json(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -447,5 +468,14 @@ mod tests {
         assert!(md.contains("#### Ray Path Summary (Aggregated)"));
         assert!(!md.contains("Opt. Thickness"));
         assert!(md.contains("Vacuum"));
+
+        assert_eq!(report.render(ReportFormat::Markdown).unwrap(), md);
+        let json = report.render(ReportFormat::Json).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["results"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            parsed["physics_data"]["energy_groups"],
+            serde_json::json!([0.5, 1.0, 2.0])
+        );
     }
 }

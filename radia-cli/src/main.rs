@@ -8,11 +8,26 @@ use radia_core::kernel::{calculate_dose_rate_parallel, calculate_dose_rate_with_
 use radia_core::mass_attenuation::{MaterialIndex, MaterialRegistry};
 use radia_core::physics::MaterialPhysicsTable;
 use radia_input::SimulationInput;
-use radia_report::SimulationReport;
+use radia_report::{ReportFormat, SimulationReport};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, fmt};
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum ReportFormatArg {
+    Markdown,
+    Json,
+}
+
+impl From<ReportFormatArg> for ReportFormat {
+    fn from(value: ReportFormatArg) -> Self {
+        match value {
+            ReportFormatArg::Markdown => ReportFormat::Markdown,
+            ReportFormatArg::Json => ReportFormat::Json,
+        }
+    }
+}
 
 #[derive(ValueEnum, Clone, Debug)]
 enum CollectorSub {
@@ -39,9 +54,17 @@ struct Args {
         short,
         long,
         default_value = "report.md",
-        help = "Output file for the detailed markdown report"
+        help = "Output file for the detailed report"
     )]
     output_report: PathBuf,
+
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = ReportFormatArg::Markdown,
+        help = "Output format for the detailed report"
+    )]
+    report_format: ReportFormatArg,
 
     #[arg(
         long,
@@ -164,10 +187,11 @@ fn main() -> Result<()> {
     .into_diagnostic()?;
 
     info!("Calculating dose rates...");
+    let detectors = sim_input.expanded_detectors();
 
     match args.collector {
         CollectorSub::Fast => {
-            for det in &sim_input.detectors {
+            for det in &detectors {
                 let dose_rate = calculate_dose_rate_parallel(
                     &physics_table,
                     &world,
@@ -192,7 +216,7 @@ fn main() -> Result<()> {
                 args.input.to_string_lossy().to_string(),
             );
 
-            for det in &sim_input.detectors {
+            for det in &detectors {
                 let (dose_rate, stats) = calculate_dose_rate_with_stats_parallel(
                     &physics_table,
                     &world,
@@ -214,8 +238,10 @@ fn main() -> Result<()> {
                 );
             }
 
-            let markdown = report.to_markdown();
-            if let Err(e) = std::fs::write(&args.output_report, markdown) {
+            let content = report
+                .render(args.report_format.into())
+                .into_diagnostic()?;
+            if let Err(e) = std::fs::write(&args.output_report, content) {
                 tracing::error!("Failed to write report to {:?}: {}", args.output_report, e);
             } else {
                 info!("Wrote detailed report to {:?}", args.output_report);

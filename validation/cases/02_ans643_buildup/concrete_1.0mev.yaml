@@ -9,7 +9,7 @@ world:
       center: [0.0, 0.0, 0.0]
       radius: 300.038485
   cells:
-    - material_name: "Concrete"
+    - material: "Concrete"
       csg: "inf_medium"
 
 user_defined_materials:
@@ -27,18 +27,18 @@ user_defined_materials:
       20: 0.0826
       26: 0.0122
 
-dose_quantity:
-  buildup_alias_map:
+response:
+  buildup_map:
     "Concrete": "Concrete"
-  energy_groups: [1.0]
+  energies_mev: [1.0]
   conversion_factors: [1.0]
 
 source:
   type: "Point"
   position: [0.0, 0.0, 0.0]
   intensity: 1.0
-  energy_groups: [1.0]
-  intensity_by_group: [1.0]
+  energies_mev: [1.0]
+  group_weights: [1.0]
 
 detectors:
   - name: mfp_1

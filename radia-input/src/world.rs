@@ -33,7 +33,7 @@ pub enum PrimitiveInput {
         radius: f32,
     },
     #[serde(alias = "RPP", alias = "Aabb", alias = "AABB")]
-    RectangularParallelPiped {
+    RectangularParallelepiped {
         #[garde(length(min = 1))]
         name: String,
         #[garde(dive)]
@@ -47,7 +47,7 @@ pub enum PrimitiveInput {
         #[garde(skip)]
         center: [f32; 3],
         #[garde(custom(is_vector_longer_than_epsilon))]
-        vector: [f32; 3],
+        axis: [f32; 3],
         #[garde(range(min = 0.0))]
         radius: f32,
     },
@@ -57,7 +57,7 @@ impl PrimitiveInput {
     pub fn name(&self) -> &str {
         match self {
             PrimitiveInput::Sphere { name, .. } => name,
-            PrimitiveInput::RectangularParallelPiped { name, .. } => name,
+            PrimitiveInput::RectangularParallelepiped { name, .. } => name,
             PrimitiveInput::FiniteCylinder { name, .. } => name,
         }
     }
@@ -66,7 +66,7 @@ impl PrimitiveInput {
 #[derive(Serialize, Deserialize, Debug, Validate, Clone)]
 pub struct CellInput {
     #[garde(skip)]
-    pub material_name: String,
+    pub material: String,
     #[garde(custom(validate_csg_syntax_garde))]
     pub csg: String,
 }
@@ -99,10 +99,9 @@ impl WorldInput {
             .into_iter()
             .map(|cell_input| {
                 let csg = parse_csg(&cell_input.csg, &prim_map)?;
-                let material_id =
-                    *material_map.get(&cell_input.material_name).ok_or_else(|| {
-                        InputError::MaterialNotFound(cell_input.material_name.clone())
-                    })?;
+                let material_id = *material_map
+                    .get(&cell_input.material)
+                    .ok_or_else(|| InputError::MaterialNotFound(cell_input.material.clone()))?;
                 Ok(Cell { csg, material_id })
             })
             .collect::<Result<_, InputError>>()?;
@@ -135,7 +134,7 @@ fn convert_primitive(p: &PrimitiveInput) -> Primitive {
             center: Vec3A::from_array(*center),
             radius2: radius * radius,
         },
-        PrimitiveInput::RectangularParallelPiped { bounds, .. } => {
+        PrimitiveInput::RectangularParallelepiped { bounds, .. } => {
             Primitive::RectangularParallelPiped {
                 min: Vec3A::from_array(bounds.min),
                 max: Vec3A::from_array(bounds.max),
@@ -143,11 +142,11 @@ fn convert_primitive(p: &PrimitiveInput) -> Primitive {
         }
         PrimitiveInput::FiniteCylinder {
             center,
-            vector,
+            axis,
             radius,
             ..
         } => {
-            let v = Vec3A::from_array(*vector);
+            let v = Vec3A::from_array(*axis);
             let length = v.length();
             Primitive::FiniteCylinder {
                 center: Vec3A::from_array(*center),
@@ -176,13 +175,13 @@ primitives:
     center: [0.0, 0.0, 0.0]
     radius: 2.0
   - name: whole_world
-    type: RectangularParallelPiped
+    type: RectangularParallelepiped
     min: [0.0, 0.0, 0.0]
     max: [1.0, 1.0, 1.0]
 cells: 
-  - material_name: Water
+  - material: Water
     csg: source
-  - material_name: Air
+  - material: Air
     csg: whole_world - source
 "#;
 
@@ -235,10 +234,10 @@ cells:
   - name: c
     type: CYL
     center: [0.0, 0.0, 0.0]
-    vector: [0.0, 0.0, 1.0]
+    axis: [0.0, 0.0, 1.0]
     radius: 0.5
 cells:
-- material_name: Water
+- material: Water
   csg: s
         "#;
 
@@ -246,15 +245,15 @@ cells:
         assert!(matches!(input.primitives[0], PrimitiveInput::Sphere { .. }));
         assert!(matches!(
             input.primitives[1],
-            PrimitiveInput::RectangularParallelPiped { .. }
+            PrimitiveInput::RectangularParallelepiped { .. }
         ));
         assert!(matches!(
             input.primitives[2],
-            PrimitiveInput::RectangularParallelPiped { .. }
+            PrimitiveInput::RectangularParallelepiped { .. }
         ));
         assert!(matches!(
             input.primitives[3],
-            PrimitiveInput::RectangularParallelPiped { .. }
+            PrimitiveInput::RectangularParallelepiped { .. }
         ));
         assert!(matches!(
             input.primitives[4],
@@ -275,11 +274,11 @@ primitives:
   - {name: s6, type: Sphere, center: [5.0, 0.0, 0.0], radius: 1.0 }
   - {name: s7, type: Sphere, center: [6.0, 0.0, 0.0], radius: 1.0 }
 cells:
-  - material_name: Water
+  - material: Water
     csg: s1 + s2 + s3 + s4 + s5 + s6 + s7
-  - material_name: Air
+  - material: Air
     csg: s1 * s2 * s3 * s4 * s5 * s6 * s7
-  - material_name: Air
+  - material: Air
     csg: (s1 + s2) * s3
 "#;
 
@@ -309,9 +308,9 @@ cells:
     }
     #[test]
     fn test_validate_csg_syntax() {
-        let yaml = "material_name: mat1\ncsg: p1 | p2";
+        let yaml = "material: mat1\ncsg: p1 | p2";
         assert!(serde_saphyr::from_str_valid::<CellInput>(yaml).is_err());
-        let yaml = "material_name: mat1\ncsg: p1 p2";
+        let yaml = "material: mat1\ncsg: p1 p2";
         assert!(serde_saphyr::from_str_valid::<CellInput>(yaml).is_err());
     }
 }

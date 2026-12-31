@@ -11,38 +11,38 @@ world:
     - name: cavity
       type: "CYL"
       center: [0.0, 0.0, 0.0]
-      vector: [0.0, 0.0, 400.0]
+      axis: [0.0, 0.0, 400.0]
       radius: 50.0
     - name: inner_shell
       type: "CYL"
       center: [0.0, 0.0, 0.0]
-      vector: [0.0, 0.0, 410.0]
+      axis: [0.0, 0.0, 410.0]
       radius: 55.0
     - name: lead_shield
       type: "CYL"
       center: [0.0, 0.0, 0.0]
-      vector: [0.0, 0.0, 440.0]
+      axis: [0.0, 0.0, 440.0]
       radius: 70.0
     - name: neutron_shield
       type: "CYL"
       center: [0.0, 0.0, 0.0]
-      vector: [0.0, 0.0, 480.0]
+      axis: [0.0, 0.0, 480.0]
       radius: 90.0
     - name: outer_shell
       type: "CYL"
       center: [0.0, 0.0, 0.0]
-      vector: [0.0, 0.0, 490.0]
+      axis: [0.0, 0.0, 490.0]
       radius: 95.0
   cells:
-    - material_name: "Air"
+    - material: "Air"
       csg: "cavity"
-    - material_name: "Iron"
+    - material: "Iron"
       csg: "inner_shell - cavity"
-    - material_name: "Lead"
+    - material: "Lead"
       csg: "lead_shield - inner_shell"
-    - material_name: "Water"
+    - material: "Water"
       csg: "neutron_shield - lead_shield"
-    - material_name: "Iron"
+    - material: "Iron"
       csg: "outer_shell - neutron_shield"
 
 user_defined_materials:
@@ -66,14 +66,14 @@ user_defined_materials:
     composition:
       "Pb": 1.0
 
-dose_quantity:
-  buildup_alias_map:
+response:
+  buildup_map:
     "Air": "none"
     "Water": "none"
     "Iron": "none"
     "Lead": "none"
   # Representative of Cs-137 (0.662) and Co-60 (1.173, 1.332)
-  energy_groups: [0.6617, 1.173, 1.332]
+  energies_mev: [0.6617, 1.173, 1.332]
   conversion_factors: [1.0, 1.0, 1.0]
 
 source:
@@ -82,11 +82,11 @@ source:
   axis: [0.0, 0.0, 380.0]
   radius: 45.0
   nd_r: 20
-  nd_c: 20
+  nd_theta: 20
   nd_h: 20
-  total_intensity: 1.0e10
-  energy_groups: [0.6617, 1.173, 1.332]
-  intensity_by_group: [0.6, 0.2, 0.2]
+  intensity: 1.0e10
+  energies_mev: [0.6617, 1.173, 1.332]
+  group_weights: [0.6, 0.2, 0.2]
 
 detectors:
   - name: Surface

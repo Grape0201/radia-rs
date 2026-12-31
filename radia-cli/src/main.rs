@@ -109,7 +109,7 @@ fn main() -> Result<()> {
         .world
         .cells
         .iter()
-        .map(|c| c.material_name.clone())
+        .map(|c| c.material.clone())
         .collect::<Vec<_>>();
     used_materials.sort();
     used_materials.dedup();
@@ -155,8 +155,8 @@ fn main() -> Result<()> {
             Err(_) => GPBuildupProvider::new(),
         }
     };
-    info!("Registering user defined buildup parameters...");
-    for (name, params) in &sim_input.dose_quantity.buildup_params {
+    info!("Registering user defined buildup tables...");
+    for (name, params) in &sim_input.response.user_defined_buildup_tables {
         gp_provider.insert_data(
             name.clone(),
             params.iter().map(|p| GPParams::from(p.clone())).collect(),
@@ -171,14 +171,14 @@ fn main() -> Result<()> {
         ),
     };
 
-    let energy_groups = &sim_input.source.energy_groups;
-    let intensity_by_group = &sim_input.source.intensity_by_group;
+    let energy_groups = &sim_input.source.energies_mev;
+    let intensity_by_group = &sim_input.source.group_weights;
     let srcs = sim_input.source.shape.clone().build();
 
     info!("Generating material physics table for a source...");
     let physics_table = MaterialPhysicsTable::generate(
         &used_materials,
-        &sim_input.dose_quantity.buildup_alias_map,
+        &sim_input.response.buildup_map,
         &registry,
         energy_groups,
         &provider,

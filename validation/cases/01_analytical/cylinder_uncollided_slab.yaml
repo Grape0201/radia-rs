@@ -6,16 +6,16 @@ world:
     - name: water_cyl
       type: "CYL"
       center: [0.0, 0.0, 0.0]
-      vector: [0.0, 0.0, 40.0]
+      axis: [0.0, 0.0, 40.0]
       radius: 10.0
     - name: iron_slab
       type: "RPP"
       min: [15.0, -100.0, -100.0]
       max: [20.0, 100.0, 100.0]
   cells:
-    - material_name: "Water"
+    - material: "Water"
       csg: "water_cyl"
-    - material_name: "Iron"
+    - material: "Iron"
       csg: "iron_slab"
 
 user_defined_materials:
@@ -29,11 +29,11 @@ user_defined_materials:
     composition:
       26: 1.0
 
-dose_quantity:
-  buildup_alias_map:
+response:
+  buildup_map:
     "Water": "none"
     "Iron": "none"
-  energy_groups: [1.0]
+  energies_mev: [1.0]
   conversion_factors: [1.0]
 
 source:
@@ -42,11 +42,11 @@ source:
   axis: [0.0, 0.0, 40.0]
   radius: 10.0
   nd_r: 12
-  nd_c: 24
+  nd_theta: 24
   nd_h: 24
-  total_intensity: 1.0e6
-  energy_groups: [1.0]
-  intensity_by_group: [1.0]
+  intensity: 1.0e6
+  energies_mev: [1.0]
+  group_weights: [1.0]
 
 detectors:
   - name: behind_slab

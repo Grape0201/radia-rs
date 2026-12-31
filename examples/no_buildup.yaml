@@ -5,13 +5,13 @@ world:
       center: [0.0, 0.0, 0.0]
       radius: 2.0
     - name: shield_box
-      type: "RectangularParallelPiped"
+      type: "RectangularParallelepiped"
       min: [-5.0, -5.0, -5.0]
       max: [5.0, 5.0, 5.0]
   cells:
-    - material_name: "Water"
+    - material: "Water"
       csg: "source_sphere"
-    - material_name: "Iron"
+    - material: "Iron"
       csg: "shield_box - source_sphere"
 
 user_defined_materials:
@@ -25,19 +25,19 @@ user_defined_materials:
     composition:
       Fe: 1.0
 
-dose_quantity:
-  buildup_alias_map:
+response:
+  buildup_map:
     "Water": "none"
     "Iron": "none"
-  energy_groups: [1.0]
+  energies_mev: [1.0]
   conversion_factors: [1.0]
 
 source:
   type: "Point"
   position: [0.0, 0.0, 0.0]
   intensity: 1000.0
-  energy_groups: [1.0]
-  intensity_by_group: [1.0]
+  energies_mev: [1.0]
+  group_weights: [1.0]
 
 detectors:
   - name: Det1

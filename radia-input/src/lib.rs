@@ -47,15 +47,15 @@ pub enum InputError {
 }
 
 #[derive(Deserialize, Debug, Validate, Clone)]
-pub struct DoseQuantityInput {
+pub struct ResponseInput {
     #[garde(dive)]
     #[serde(default)]
-    pub buildup_params: HashMap<String, Vec<buildup::GPParamsInput>>,
+    pub user_defined_buildup_tables: HashMap<String, Vec<buildup::GPParamsInput>>,
     #[garde(skip)]
     #[serde(default)]
-    pub buildup_alias_map: std::collections::HashMap<String, String>,
+    pub buildup_map: std::collections::HashMap<String, String>,
     #[garde(custom(is_all_zero_or_more), length(min = 1))]
-    pub energy_groups: Vec<f32>,
+    pub energies_mev: Vec<f32>,
     #[garde(custom(is_all_zero_or_more), length(min = 1))]
     pub conversion_factors: Vec<f32>,
 }
@@ -73,7 +73,7 @@ pub struct MeshTallyInput {
     pub name: String,
     pub min: [f32; 3],
     pub max: [f32; 3],
-    pub nd: [usize; 3],
+    pub divisions: [usize; 3],
 }
 
 impl garde::Validate for MeshTallyInput {
@@ -92,15 +92,15 @@ impl garde::Validate for MeshTallyInput {
         }
         let coords = ["X", "Y", "Z"];
         for (i, coord) in coords.iter().enumerate() {
-            if self.nd[i] == 0 {
+            if self.divisions[i] == 0 {
                 report.append(
                     parent(),
                     garde::Error::new(format!(
-                        "mesh tally '{}' nd must be >= 1 for coordinate {}",
+                        "mesh tally '{}' divisions must be >= 1 for coordinate {}",
                         self.name, coord
                     )),
                 );
-            } else if self.nd[i] == 1 {
+            } else if self.divisions[i] == 1 {
                 if self.min[i] > self.max[i] {
                     report.append(
                         parent(),
@@ -114,7 +114,7 @@ impl garde::Validate for MeshTallyInput {
                 report.append(
                     parent(),
                     garde::Error::new(format!(
-                        "mesh tally '{}' min must be strictly less than max when nd > 1 for coordinate {} (min: {}, max: {})",
+                        "mesh tally '{}' min must be strictly less than max when divisions > 1 for coordinate {} (min: {}, max: {})",
                         self.name, coord, self.min[i], self.max[i]
                     )),
                 );
@@ -126,7 +126,7 @@ impl garde::Validate for MeshTallyInput {
 impl MeshTallyInput {
     /// Expands this mesh tally into cell-centered `DetectorInput` points.
     pub fn expand(&self) -> Vec<DetectorInput> {
-        let [nx, ny, nz] = self.nd;
+        let [nx, ny, nz] = self.divisions;
         let dx = (self.max[0] - self.min[0]) / nx as f32;
         let dy = (self.max[1] - self.min[1]) / ny as f32;
         let dz = (self.max[2] - self.min[2]) / nz as f32;
@@ -158,7 +158,7 @@ pub struct SimulationInput {
     #[serde(default)]
     pub user_defined_materials: HashMap<String, material::UserDefinedMaterialInput>,
     #[garde(dive)]
-    pub dose_quantity: DoseQuantityInput,
+    pub response: ResponseInput,
     #[garde(dive)]
     #[serde(default)]
     pub detectors: Vec<DetectorInput>,
@@ -185,14 +185,15 @@ impl SimulationInput {
     }
 
     pub fn validate(&self) -> Result<(), InputError> {
-        if self.source.energy_groups.len() != self.source.intensity_by_group.len() {
+        if self.source.energies_mev.len() != self.source.group_weights.len() {
             return Err(InputError::InvalidEnergyGroupLength(
-                "energy_groups length and intensity_by_group length must match".to_string(),
+                "source.energies_mev length and source.group_weights length must match".to_string(),
             ));
         }
-        if self.dose_quantity.energy_groups.len() != self.dose_quantity.conversion_factors.len() {
+        if self.response.energies_mev.len() != self.response.conversion_factors.len() {
             return Err(InputError::InvalidEnergyGroupLength(
-                "dose_quantity.energy_groups length and dose_quantity.conversion_factors length must match".to_string(),
+                "response.energies_mev length and response.conversion_factors length must match"
+                    .to_string(),
             ));
         }
         if self.detectors.is_empty() && self.mesh_tallies.is_empty() {
@@ -207,7 +208,7 @@ impl SimulationInput {
         let mesh_count: usize = self
             .mesh_tallies
             .iter()
-            .map(|m| m.nd[0] * m.nd[1] * m.nd[2])
+            .map(|m| m.divisions[0] * m.divisions[1] * m.divisions[2])
             .sum();
         let mut all = Vec::with_capacity(self.detectors.len() + mesh_count);
         all.extend(self.detectors.iter().cloned());
@@ -219,9 +220,9 @@ impl SimulationInput {
 
     /// Interpolates conversion factors onto the source's energy groups
     pub fn get_interpolated_conversion_factors(&self) -> Result<Vec<f32>, InputError> {
-        let qs_e = &self.dose_quantity.energy_groups;
-        let qs_cf = &self.dose_quantity.conversion_factors;
-        let src_e = &self.source.energy_groups;
+        let qs_e = &self.response.energies_mev;
+        let qs_cf = &self.response.conversion_factors;
+        let src_e = &self.source.energies_mev;
 
         Ok(src_e
             .iter()
@@ -256,15 +257,15 @@ mod tests {
 
     fn minimal_yaml_prefix() -> &'static str {
         r#"
-dose_quantity:
-  energy_groups: [1.0]
+response:
+  energies_mev: [1.0]
   conversion_factors: [1.0]
 source:
   type: Point
   position: [0.0, 0.0, 0.0]
   intensity: 100.0
-  energy_groups: [1.0]
-  intensity_by_group: [1.0]
+  energies_mev: [1.0]
+  group_weights: [1.0]
 "#
     }
 
@@ -276,7 +277,7 @@ mesh_tallies:
   - name: xy_plane
     min: [0.0, 10.0, 5.0]
     max: [20.0, 30.0, 5.0]
-    nd: [2, 2, 1]
+    divisions: [2, 2, 1]
 ",
             minimal_yaml_prefix()
         );
@@ -304,7 +305,7 @@ mesh_tallies:
   - name: line
     min: [0.0, 0.0, 0.0]
     max: [10.0, 0.0, 0.0]
-    nd: [2, 1, 1]
+    divisions: [2, 1, 1]
 ",
             minimal_yaml_prefix()
         );
@@ -335,7 +336,7 @@ mesh_tallies:
   - name: bad
     min: [0.0, 0.0, 0.0]
     max: [10.0, 10.0, 10.0]
-    nd: [0, 1, 1]
+    divisions: [0, 1, 1]
 ",
             minimal_yaml_prefix()
         );
@@ -347,7 +348,7 @@ mesh_tallies:
   - name: bad
     min: [0.0, 0.0, 0.0]
     max: [0.0, 10.0, 10.0]
-    nd: [2, 1, 1]
+    divisions: [2, 1, 1]
 ",
             minimal_yaml_prefix()
         );
@@ -359,7 +360,7 @@ mesh_tallies:
   - name: bad
     min: [5.0, 0.0, 0.0]
     max: [4.0, 10.0, 10.0]
-    nd: [1, 1, 1]
+    divisions: [1, 1, 1]
 ",
             minimal_yaml_prefix()
         );

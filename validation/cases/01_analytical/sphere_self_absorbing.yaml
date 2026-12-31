@@ -8,7 +8,7 @@ world:
       center: [0.0, 0.0, 0.0]
       radius: 10.0
   cells:
-    - material_name: "Water"
+    - material: "Water"
       csg: "water_sphere"
 
 user_defined_materials:
@@ -18,10 +18,10 @@ user_defined_materials:
       1: 0.111898
       8: 0.888102
 
-dose_quantity:
-  buildup_alias_map:
+response:
+  buildup_map:
     "Water": "none"
-  energy_groups: [1.0]
+  energies_mev: [1.0]
   conversion_factors: [1.0]
 
 source:
@@ -31,9 +31,9 @@ source:
   nd_r: 20
   nd_theta: 24
   nd_phi: 24
-  total_intensity: 1.0e6
-  energy_groups: [1.0]
-  intensity_by_group: [1.0]
+  intensity: 1.0e6
+  energies_mev: [1.0]
+  group_weights: [1.0]
 
 detectors:
   - name: r_20cm

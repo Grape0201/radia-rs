@@ -241,12 +241,12 @@ impl SimulationReport {
             .world
             .cells
             .iter()
-            .map(|c| c.material_name.clone())
+            .map(|c| c.material.clone())
             .collect();
         used_materials.sort();
         used_materials.dedup();
 
-        let energy_groups = &sim_input.source.energy_groups;
+        let energy_groups = &sim_input.source.energies_mev;
         let mut evaluated_materials = Vec::new();
         for (i, name) in used_materials.iter().enumerate() {
             if let Some(mat_def) = registry.get_material(name) {

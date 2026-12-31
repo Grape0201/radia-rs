@@ -8,16 +8,16 @@ world:
     - name: tank
       type: "CYL"
       center: [0.0, 0.0, 533.40]
-      vector: [0.0, 0.0, 1066.80]
+      axis: [0.0, 0.0, 1066.80]
       radius: 182.88
     - name: air_world
       type: "SPH"
       center: [0.0, 0.0, 533.40]
       radius: 20000.0
   cells:
-    - material_name: "Water"
+    - material: "Water"
       csg: "tank"
-    - material_name: "Air"
+    - material: "Air"
       csg: "air_world - tank"
 
 user_defined_materials:
@@ -34,11 +34,11 @@ user_defined_materials:
       8: 0.231781
       18: 0.012827
 
-dose_quantity:
-  buildup_alias_map:
+response:
+  buildup_map:
     "Water": "Water"
     "Air": "Air"
-  energy_groups: [0.8]
+  energies_mev: [0.8]
   conversion_factors: [1.16573094e-02]
 
 source:
@@ -47,11 +47,11 @@ source:
   axis: [0.0, 0.0, 1066.80]
   radius: 182.88
   nd_r: 20
-  nd_c: 24
+  nd_theta: 24
   nd_h: 40
-  total_intensity: 4.203360e+09
-  energy_groups: [0.8]
-  intensity_by_group: [1.0]
+  intensity: 4.203360e+09
+  energies_mev: [0.8]
+  group_weights: [1.0]
 
 detectors:
   - name: 20ft

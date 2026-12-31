@@ -34,7 +34,7 @@ Input validation is deliberately split into two distinct stages to maintain sepa
 
 1. **Structural & Self-Contained Validation (`radia-input`)**
    - **Scope:** Validates syntax, structure, and internal consistency of configurations without requiring heavy data loading.
-   - **Examples:** Ensuring arrays match in length (e.g., `energy_groups` vs `intensity_by_group`), ensuring numeric bounds, enforcing non-empty arrays, and verifying internal cross-references.
+   - **Examples:** Ensuring arrays match in length (e.g., `energies_mev` vs `group_weights`), ensuring numeric bounds, enforcing non-empty arrays, and verifying internal cross-references.
    - **Implementation:** Executed via `SimulationInput::validate()` directly after YAML deserialization.
 
 2. **Semantic & Context-Dependent Validation (`radia-cli` / `radia-core`)**

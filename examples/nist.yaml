@@ -5,17 +5,17 @@ world:
       center: [0.0, 0.0, 0.0]
       radius: 2.0
     - name: shield_box
-      type: "RectangularParallelPiped"
+      type: "RectangularParallelepiped"
       min: [-5.0, -5.0, -5.0]
       max: [5.0, 5.0, 5.0]
   cells:
-    - material_name: "Water, Liquid"  # material name in the registry from NIST
+    - material: "Water, Liquid"  # material name in the registry from NIST
       csg: "source_sphere"
-    - material_name: "Concrete, Ordinary"  # material name in the registry from NIST
+    - material: "Concrete, Ordinary"  # material name in the registry from NIST
       csg: "shield_box - source_sphere"
 
-dose_quantity:
-  buildup_params:
+response:
+  user_defined_buildup_tables:
     WaterGP:
       - energy_mev: 1.0
         a: 0.1
@@ -29,18 +29,18 @@ dose_quantity:
         c: 0.6
         d: 0.04
         xk: 13.0
-  buildup_alias_map:
+  buildup_map:
     "Water, Liquid": "WaterGP"
     "Concrete, Ordinary": "WaterGP"
-  energy_groups: [1.0, 2.0]
+  energies_mev: [1.0, 2.0]
   conversion_factors: [1.0, 2.0]
 
 source:
   type: "Point"
   position: [0.0, 0.0, 0.0]
   intensity: 1000.0
-  energy_groups: [1.0, 2.0]
-  intensity_by_group: [1.0, 1.0]
+  energies_mev: [1.0, 2.0]
+  group_weights: [1.0, 1.0]
 
 detectors:
   - name: Det1

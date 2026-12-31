@@ -21,13 +21,13 @@ world:
       min: [-10.0, -61.5000, -10.0]
       max: [10.0, -20.0, 10.0]
   cells:
-    - material_name: "Concrete"
+    - material: "Concrete"
       csg: "slab_hvl1"
-    - material_name: "Concrete"
+    - material: "Concrete"
       csg: "slab_hvl12"
-    - material_name: "Concrete"
+    - material: "Concrete"
       csg: "slab_tvl1"
-    - material_name: "Concrete"
+    - material: "Concrete"
       csg: "slab_tvl12"
 
 user_defined_materials:
@@ -45,18 +45,18 @@ user_defined_materials:
       20: 0.042951
       26: 0.006435
 
-dose_quantity:
-  buildup_alias_map:
+response:
+  buildup_map:
     "Concrete": "Concrete"
-  energy_groups: [0.6, 0.8, 1.0, 1.5]
+  energies_mev: [0.6, 0.8, 1.0, 1.5]
   conversion_factors: [0.010476, 0.013428, 0.016164, 0.022032]
 
 source:
   type: "Point"
   position: [0.0, 0.0, 0.0]
   intensity: 1.0
-  energy_groups: [0.6617]
-  intensity_by_group: [1.0]
+  energies_mev: [0.6617]
+  group_weights: [1.0]
 
 detectors:
   - name: unshielded

@@ -9,23 +9,23 @@ world:
     - name: fluid
       type: "CYL"
       center: [0.0, 0.0, 0.0]
-      vector: [0.0, 1000.0, 0.0]
+      axis: [0.0, 1000.0, 0.0]
       radius: 10.0
     - name: pipe_wall
       type: "CYL"
       center: [0.0, 0.0, 0.0]
-      vector: [0.0, 1000.0, 0.0]
+      axis: [0.0, 1000.0, 0.0]
       radius: 12.0
     - name: trench_wall
       type: "RPP"
       min: [50.0, -1000.0, -100.0]
       max: [100.0, 1000.0, 100.0]
   cells:
-    - material_name: "Water"
+    - material: "Water"
       csg: "fluid"
-    - material_name: "Iron"
+    - material: "Iron"
       csg: "pipe_wall - fluid"
-    - material_name: "Concrete"
+    - material: "Concrete"
       csg: "trench_wall"
 
 user_defined_materials:
@@ -45,13 +45,13 @@ user_defined_materials:
       "Si": 0.370
       "Ca": 0.049
 
-dose_quantity:
-  buildup_alias_map:
+response:
+  buildup_map:
     "Water": "none"
     "Iron": "none"
     "Concrete": "none"
   # N-16 energies
-  energy_groups: [6.13, 7.11]
+  energies_mev: [6.13, 7.11]
   conversion_factors: [1.0, 1.0]
 
 source:
@@ -60,12 +60,12 @@ source:
   axis: [0.0, 1000.0, 0.0]
   radius: 10.0
   nd_r: 5
-  nd_c: 20
+  nd_theta: 20
   nd_h: 50
-  total_intensity: 1.0e8
-  energy_groups: [6.13, 7.11]
+  intensity: 1.0e8
+  energies_mev: [6.13, 7.11]
   # Relative emission probabilities: 6.13 MeV (67%), 7.11 MeV (5%)
-  intensity_by_group: [0.93, 0.07]
+  group_weights: [0.93, 0.07]
 
 detectors:
   - name: SurfaceOfPipe

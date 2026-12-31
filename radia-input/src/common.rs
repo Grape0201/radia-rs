@@ -54,3 +54,11 @@ pub(crate) fn is_sorted(v: &[f32], _ctx: &()) -> garde::Result {
         Err(garde::Error::new("elements must be sorted"))
     }
 }
+
+pub(crate) fn is_all_one_or_more(v: &[usize; 3], _ctx: &()) -> garde::Result {
+    if v.iter().all(|&x| x >= 1) {
+        Ok(())
+    } else {
+        Err(garde::Error::new("all divisions must be >= 1"))
+    }
+}

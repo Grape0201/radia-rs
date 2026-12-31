@@ -228,4 +228,46 @@ mod tests {
         assert_eq!(a.groups.len(), 3);
         assert_eq!(a.groups[0].count, 0);
     }
+
+    #[test]
+    fn test_stats_monoid_laws() {
+        let mut a = SegStats::default();
+        a.record(2.0);
+        a.record(5.0);
+        let mut b = SegStats::default();
+        b.record(1.0);
+        let mut c = SegStats::default();
+        c.record(8.0);
+        c.record(3.0);
+
+        // Left & right identity
+        let mut left_id = SegStats::default();
+        left_id.merge_from(&a);
+        assert_eq!(left_id.segments, a.segments);
+        assert_eq!(left_id.phys_sum, a.phys_sum);
+        assert_eq!(left_id.phys_min, a.phys_min);
+        assert_eq!(left_id.phys_max, a.phys_max);
+
+        let mut right_id = a;
+        right_id.merge_from(&SegStats::default());
+        assert_eq!(right_id.segments, a.segments);
+        assert_eq!(right_id.phys_sum, a.phys_sum);
+        assert_eq!(right_id.phys_min, a.phys_min);
+        assert_eq!(right_id.phys_max, a.phys_max);
+
+        // Associativity: (a ⊕ b) ⊕ c == a ⊕ (b ⊕ c)
+        let mut ab_c = a;
+        ab_c.merge_from(&b);
+        ab_c.merge_from(&c);
+
+        let mut bc = b;
+        bc.merge_from(&c);
+        let mut a_bc = a;
+        a_bc.merge_from(&bc);
+
+        assert_eq!(ab_c.segments, a_bc.segments);
+        assert!((ab_c.phys_sum - a_bc.phys_sum).abs() < 1e-12);
+        assert_eq!(ab_c.phys_min, a_bc.phys_min);
+        assert_eq!(ab_c.phys_max, a_bc.phys_max);
+    }
 }

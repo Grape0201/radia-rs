@@ -95,8 +95,8 @@ impl BuildupCubicLut {
             let theta = (2 * k + 1) as f64 * std::f64::consts::FRAC_PI_8;
             let z = theta.cos();
             nodes_t[k] = 0.5 * (1.0 + z);
-            for j in 0..4 {
-                cos_table[j][k] = (j as f64 * theta).cos();
+            for (j, row) in cos_table.iter_mut().enumerate() {
+                row[k] = (j as f64 * theta).cos();
             }
         }
 

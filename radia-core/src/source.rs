@@ -169,3 +169,64 @@ pub fn generate_sphere_source(
 
     sources
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_generate_cuboid_source_count_bounds_and_intensity() {
+        let total = 123.5f32;
+        let srcs = generate_cuboid_source(-2.0, 4.0, 1.0, 5.0, -3.0, 3.0, 3, 4, 5, total);
+        assert_eq!(srcs.len(), 3 * 4 * 5);
+        let sum: f64 = srcs.iter().map(|s| s.intensity as f64).sum();
+        assert!((sum - total as f64).abs() < 1e-4);
+        for s in &srcs {
+            assert!(s.position.x > -2.0 && s.position.x < 4.0);
+            assert!(s.position.y > 1.0 && s.position.y < 5.0);
+            assert!(s.position.z > -3.0 && s.position.z < 3.0);
+            assert!(s.intensity > 0.0);
+        }
+    }
+
+    #[test]
+    fn test_generate_sphere_source_count_bounds_and_intensity() {
+        let center = Vec3A::new(1.0, -2.0, 3.0);
+        let radius = 5.0f32;
+        let total = 42.0f32;
+        let srcs = generate_sphere_source(center, radius, 4, 6, 8, total);
+        assert_eq!(srcs.len(), 4 * 6 * 8);
+        let sum: f64 = srcs.iter().map(|s| s.intensity as f64).sum();
+        assert!((sum - total as f64).abs() < 1e-4);
+        for s in &srcs {
+            let d = (Vec3A::from(s.position) - center).length();
+            assert!(d > 0.0 && d < radius);
+            assert!(s.intensity > 0.0);
+        }
+    }
+
+    #[test]
+    fn test_generate_cylinder_source_general_and_diagonal_axis() {
+        let start = Vec3A::new(1.0, 2.0, -1.0);
+        let radius = 3.0f32;
+        let total = 100.0f32;
+
+        // Test both a regular axis and the (1,1,1) fallback axis branch
+        for axis in [Vec3A::new(0.0, 0.0, 10.0), Vec3A::new(6.0, 6.0, 6.0)] {
+            let height = axis.length();
+            let w = axis / height;
+            let srcs = generate_cylinder_source(start, axis, radius, 8, 5, 4, total);
+            assert_eq!(srcs.len(), 8 * 5 * 4);
+            let sum: f64 = srcs.iter().map(|s| s.intensity as f64).sum();
+            assert!((sum - total as f64).abs() < 1e-4);
+            for s in &srcs {
+                let rel = Vec3A::from(s.position) - start;
+                let z = rel.dot(w);
+                let radial = (rel - w * z).length();
+                assert!(z > 0.0 && z < height, "z={z} out of (0, {height})");
+                assert!(radial > 0.0 && radial < radius, "r={radial} out of (0, {radius})");
+                assert!(s.intensity > 0.0);
+            }
+        }
+    }
+}

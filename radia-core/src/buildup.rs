@@ -278,6 +278,15 @@ impl GPBuildupProvider {
             let p2 = &params_list[i + 1];
 
             if target_energy >= p1.energy_mev && target_energy <= p2.energy_mev {
+                if (p2.energy_mev - p1.energy_mev).abs() <= E_EPSILON {
+                    return Ok(BuildupModel::GeometricProgression {
+                        a: p1.a,
+                        b: p1.b,
+                        c: p1.c,
+                        d: p1.d,
+                        xk: p1.xk,
+                    });
+                }
                 // Log-linear interpolation weight
                 let log_e1 = p1.energy_mev.ln();
                 let log_e2 = p2.energy_mev.ln();

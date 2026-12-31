@@ -12,8 +12,8 @@
 | `01_csg.md` | `csg/logic.rs`, `csg/mod.rs` | RPN 検証・参照評価・抽象解釈コンパイラ・多バックエンド評価器とキャッシュ | **最優先（純粋離散・Mathlib不要）** |
 | `02_ray_segmentation.md` | `primitive/*.rs`, `csg/sweep.rs` | プリミティブ交差区間、AABB カリング、`init`/`enter`/`exit` 分類、ソーティングネットワーク、スイープライン分割 | 高 |
 | `03_kernel_and_stats.md` | `kernel/*.rs`, `stats.rs` | 点減衰核法カーネル、多層ビルドアップ材質選択、`mat_gen` 世代管理、統計量モノイド則 | 高 |
-| `04_physics_and_buildup.md`（予定） | `mass_attenuation.rs`, `buildup.rs`, `physics.rs`, `simd_math.rs` | 線減衰係数、ビルドアップモデル、対数線形補間、LUT/SIMD 近似の精度契約 | 中〜低（数値テスト中心） |
-| `05_source.md`（予定） | `source.rs` | 体積線源（円柱・直方体・球）の離散化と総強度保存 | 中 |
+| `04_physics_and_buildup.md` | `mass_attenuation.rs`, `buildup.rs`, `physics.rs`, `simd_math.rs` | 線減衰係数、ビルドアップモデル、対数線形補間、LUT/SIMD 近似の精度契約 | 中〜低（数値テスト中心） |
+| `05_source.md` | `source.rs` | 体積線源（円柱・直方体・球）の離散化と総強度保存 | 中 |
 
 ---
 
